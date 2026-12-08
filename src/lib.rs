@@ -467,10 +467,6 @@ struct Phase {
     interval_id: i64,
     period_id: i64,
 }
-type Phase1 = Phase; // LT period
-type Phase2 = Phase; // PASA period
-type Phase3 = Phase; // MT period
-type Phase4 = Phase; // ST period
 
 #[derive(Debug, Clone)]
 enum PhaseType {
@@ -1950,7 +1946,7 @@ impl SolutionDataset {
         let interval_id = get_child(phase_node, "interval_id")?;
         let period_id = get_child(phase_node, "period_id")?;
 
-        let phase = Phase1 {
+        let phase = Phase {
             interval_id,
             period_id,
         };
@@ -1965,7 +1961,7 @@ impl SolutionDataset {
         let interval_id = get_child(phase_node, "interval_id")?;
         let period_id = get_child(phase_node, "period_id")?;
 
-        let phase = Phase2 {
+        let phase = Phase {
             interval_id,
             period_id,
         };
@@ -1980,7 +1976,7 @@ impl SolutionDataset {
         let interval_id = get_child(phase_node, "interval_id")?;
         let period_id = get_child(phase_node, "period_id")?;
 
-        let phase = Phase3 {
+        let phase = Phase {
             interval_id,
             period_id,
         };
@@ -1995,7 +1991,7 @@ impl SolutionDataset {
         let interval_id = get_child(phase_node, "interval_id")?;
         let period_id = get_child(phase_node, "period_id")?;
 
-        let phase = Phase4 {
+        let phase = Phase {
             interval_id,
             period_id,
         };
