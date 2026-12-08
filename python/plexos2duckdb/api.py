@@ -150,6 +150,7 @@ class PLEXOS2DuckDB:
         self._output_path = self._normalize_output_path(output_path, self._input_path)
         self._read_only = read_only
         self._connection: duckdb.DuckDBPyConnection | None = None
+        self._connection_path = None
 
     def __enter__(self) -> PLEXOS2DuckDB:
         self.open()
@@ -242,18 +243,28 @@ class PLEXOS2DuckDB:
         read_only: bool | None = None,
     ) -> duckdb.DuckDBPyConnection:
         database_path = self._resolve_output_path(database)
-        if read_only is not None:
-            self._read_only = read_only
-        if self._connection is None:
-            self._connection = duckdb.connect(
-                str(database_path), read_only=self._read_only
-            )
+        # Anchor file identity at open time without turning DuckDB's in-memory names into paths.
+        if not str(database_path).startswith(":memory:"):
+            database_path = database_path.resolve()
+        read_only = self._read_only if read_only is None else read_only
+        if self._connection is not None:
+            if database_path != self._connection_path or read_only != self._read_only:
+                raise PLEXOS2DuckDBError(
+                    f"A managed DuckDB connection is already open for '{self._connection_path}' "
+                    f"(read_only={self._read_only}). Call `close()` before changing the database or access mode."
+                )
+            return self._connection
+
+        self._connection = duckdb.connect(str(database_path), read_only=read_only)
+        self._connection_path = database_path
+        self._read_only = read_only
         return self._connection
 
     def close(self) -> None:
         if self._connection is not None:
             self._connection.close()
             self._connection = None
+            self._connection_path = None
 
     def _repr_items(self) -> list[tuple[str, Any]]:
         items: list[tuple[str, Any]] = []
@@ -306,6 +317,11 @@ class PLEXOS2DuckDB:
         table_name_pattern: str | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> pathlib.Path:
+        # Publishing a new output would leave managed queries bound to the old database.
+        if self._connection is not None:
+            raise PLEXOS2DuckDBError(
+                "Call `close()` on the managed DuckDB connection before converting."
+            )
         input_path = self._resolve_input_path(input_path)
         requested_output_path = (
             pathlib.Path(output_path) if output_path is not None else self._output_path
