@@ -158,3 +158,7 @@ with client as db:
     # assumes output_path exists at "./Model DAY_AHEAD Solution.duckdb"
     print(db.connection.query("SELECT * FROM information_schema.tables"))
 ```
+
+### Database
+
+<img width="900" height="875" alt="image" src="https://github.com/user-attachments/assets/5e0f46b9-77ab-4238-84fa-0492042e13f1" />
