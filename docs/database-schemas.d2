@@ -1,0 +1,72 @@
+# Keep generated SVGs out of the checkout:
+# d2 docs/database-schemas.d2 /tmp/plexos2duckdb-database-schemas.svg
+vars: {
+  d2-config: {
+    layout-engine: tala
+    theme: 0
+    dark-theme: 200
+    pad: 20
+  }
+}
+
+direction: right
+
+classes: {
+  schema: {
+    style.border-radius: 8
+    grid-rows: 2
+    vertical-gap: 4
+  }
+  # Distinguish queryable schema names from their descriptions.
+  schema_name: {
+    shape: text
+    style.font: mono
+    style.bold: true
+    style.font-size: 18
+  }
+  schema_description: {
+    shape: text
+    style.font-size: 14
+  }
+}
+
+solution: PLEXOS solution {
+  shape: document
+}
+
+duckdb: DuckDB {
+  main: "" {
+    class: schema
+    name: main {class: schema_name}
+    summary: Conversion metadata {class: schema_description}
+  }
+  raw: "" {
+    class: schema
+    name: raw {class: schema_name}
+    summary: Source metadata {class: schema_description}
+  }
+  data: "" {
+    class: schema
+    name: data {class: schema_name}
+    summary: Numeric results {class: schema_description}
+  }
+  processed: "" {
+    class: schema
+    name: processed {class: schema_name}
+    summary: Lookups and result catalog {class: schema_description}
+  }
+  report: "" {
+    class: schema
+    name: report {class: schema_name}
+    summary: Readable results {class: schema_description}
+  }
+
+  raw -> processed: source metadata
+  raw -> report: "keys\nsamples"
+  processed -> report: enriched metadata
+  data -> report: values
+}
+
+solution -> duckdb.main: source info
+solution -> duckdb.raw: XML metadata
+solution -> duckdb.data: binary results
