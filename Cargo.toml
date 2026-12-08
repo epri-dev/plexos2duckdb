@@ -34,6 +34,14 @@ clap_complete = "4.6.11"
 quick-xml = "0.42.0"
 ahash = "0.8.12"
 
+# Keep useful dependency backtraces without full debug info in third-party crates.
+[profile.dev.package."*"]
+debug = "line-tables-only"
+
+# Skip the large native debug symbols from bundled DuckDB entirely.
+[profile.dev.package.libduckdb-sys]
+debug = false
+
 [profile.release]
 debug = "full"
 strip = "none"
