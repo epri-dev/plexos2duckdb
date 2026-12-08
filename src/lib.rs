@@ -1020,6 +1020,7 @@ pub struct DuckdbBuilder<'a> {
     data_write_threads: Option<usize>,
     data_table_name_pattern: Option<regex::Regex>,
     external_data_parquet_dir: Option<std::path::PathBuf>,
+    overwrite: bool,
     report: Option<&'a mut dyn FnMut(&str)>,
     progress: Option<&'a mut dyn FnMut(ProgressEvent)>,
 }
@@ -1032,9 +1033,15 @@ impl<'a> DuckdbBuilder<'a> {
             data_write_threads: None,
             data_table_name_pattern: None,
             external_data_parquet_dir: None,
+            overwrite: false,
             report: None,
             progress: None,
         }
+    }
+
+    pub fn with_overwrite(mut self, overwrite: bool) -> Self {
+        self.overwrite = overwrite;
+        self
     }
 
     pub fn with_data_write_threads(mut self, threads: usize) -> Self {
@@ -1089,6 +1096,7 @@ impl<'a> DuckdbBuilder<'a> {
             self.data_write_threads,
             self.data_table_name_pattern.as_ref(),
             self.external_data_parquet_dir.as_deref(),
+            self.overwrite,
         )
     }
 }
@@ -2275,6 +2283,7 @@ impl SolutionDataset {
         data_write_threads: Option<usize>,
         data_table_name_pattern: Option<&regex::Regex>,
         external_data_parquet_dir: Option<&std::path::Path>,
+        overwrite: bool,
     ) -> Result<()> {
         let db_path = db_path.as_ref();
         // Use the same selection for the storage, report views, and result catalog.
@@ -2611,7 +2620,7 @@ impl SolutionDataset {
             &mut step_index,
             total_steps,
             label,
-            |_progress| Self::persist_duckdb_database(con, stage_dir, db_path),
+            |_progress| Self::persist_duckdb_database(con, stage_dir, db_path, overwrite),
         )?;
 
         Ok(())
@@ -3802,10 +3811,8 @@ impl SolutionDataset {
 
     /// Finalize the staging DuckDB and move it into place at `db_path`.
     ///
-    /// The staging file lives in a tempdir inside `db_path.parent()`, so it
-    /// is on the same filesystem as the destination and `rename(2)` is
-    /// atomic. This avoids the full read+write pass that
-    /// `ATTACH ... COPY FROM DATABASE ... CHECKPOINT` would perform.
+    /// The staging file lives beside the destination so it can be published
+    /// on the same filesystem without copying the completed database.
     ///
     /// Safety notes for future editors:
     /// * All views in the staging DB must use unqualified catalog names
@@ -3818,24 +3825,28 @@ impl SolutionDataset {
         con: duckdb::Connection,
         staging_dir: tempfile::TempDir,
         db_path: &std::path::Path,
+        overwrite: bool,
     ) -> Result<()> {
         con.execute_batch("PRAGMA force_checkpoint;")?;
         con.execute_batch("CHECKPOINT;")?;
         drop(con);
 
-        let staging_path = Self::staging_db_path(&staging_dir);
-        std::fs::rename(&staging_path, db_path).map_err(|err| {
+        let staged = tempfile::TempPath::try_from_path(Self::staging_db_path(&staging_dir))?;
+        // Enforce overwrite at publication so a failed conversion cannot remove an old database
+        // and a file created after the caller's preflight check is not clobbered by default.
+        let result = if overwrite {
+            staged.persist(db_path)
+        } else {
+            staged.persist_noclobber(db_path)
+        };
+        result.map_err(|err| {
             eyre!(
                 "failed to move staging DuckDB {} to {}: {}",
-                staging_path.display(),
+                err.path.display(),
                 db_path.display(),
-                err,
+                err.error,
             )
-        })?;
-        // Explicit drop so the tempdir (now empty of the staging file) is
-        // cleaned up here rather than at the end of the enclosing scope.
-        drop(staging_dir);
-        Ok(())
+        })
     }
 
     pub(crate) fn read_exact_at(
@@ -5112,7 +5123,7 @@ mod tests {
               INSERT INTO numbers VALUES (1), (2), (3);
             ",
         )?;
-        SolutionDataset::persist_duckdb_database(con, stage_dir, &db_path)?;
+        SolutionDataset::persist_duckdb_database(con, stage_dir, &db_path, false)?;
 
         Ok((output_dir, db_path))
     }

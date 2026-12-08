@@ -46,7 +46,7 @@ pub struct ConvertArgs {
     /// Path to the output DuckDB file (leave empty to use the same name as input)
     #[arg(short, long)]
     pub output: Option<std::path::PathBuf>,
-    /// Overwrite the output DuckDB file if it already exists
+    /// Replace an existing output DuckDB file only after conversion succeeds
     #[arg(long, default_value_t = false)]
     pub force: bool,
     /// Disable progress bar output
@@ -285,14 +285,12 @@ fn resolve_output_path(
     } else {
         output_path
     };
-    if output_path.exists() {
-        if !force {
-            return Err(eyre!(
-                "Output file already exists: \"{}\". Re-run with `--force` to overwrite it",
-                output_path.display().to_string().bold()
-            ));
-        }
-        std::fs::remove_file(&output_path)?;
+    // Fail fast on a known collision, but leave the destination untouched until publication.
+    if !force && output_path.try_exists()? {
+        return Err(eyre!(
+            "Output file already exists: \"{}\". Re-run with `--force` to overwrite it",
+            output_path.display().to_string().bold()
+        ));
     }
     Ok(output_path)
 }
@@ -866,7 +864,7 @@ fn convert(args: ConvertArgs) -> Result<()> {
     };
 
     report("Creating DuckDB database");
-    let mut builder = dataset.to_duckdb(&output_path);
+    let mut builder = dataset.to_duckdb(&output_path).with_overwrite(args.force);
     if let Some(threads) = args.n_threads {
         builder = builder.with_data_write_threads(threads.get());
     }
