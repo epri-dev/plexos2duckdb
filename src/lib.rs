@@ -1834,10 +1834,7 @@ impl SolutionDataset {
         let week_id = get_child(period_node, "week_id")?;
         let month_id = get_child(period_node, "month_id")?;
         let fiscal_year_id = get_child(period_node, "fiscal_year_id")?;
-        let datetime: String = get_child(period_node, "datetime")?;
-        let datetime =
-            chrono::DateTime::parse_from_str(&format!("{datetime} +0000"), "%d/%m/%Y %H:%M:%S %z")?
-                .into();
+        let datetime = get_period_datetime(period_node, "datetime")?;
         let period_of_day = get_child(period_node, "period_of_day")?;
         let quarter_id = get_child(period_node, "quarter_id").ok();
 
@@ -1861,8 +1858,7 @@ impl SolutionDataset {
 
     fn parse_period1(&mut self, period_node: &Node) -> Result<()> {
         let day_id = get_child(period_node, "day_id")?;
-        let date: String = get_child(period_node, "date")?;
-        let date = parse_datetime_to_utc(&date)?;
+        let date = get_period_datetime(period_node, "date")?;
         let week_id = get_child(period_node, "week_id")?;
         let month_id = get_child(period_node, "month_id")?;
         let fiscal_year_id = get_child(period_node, "fiscal_year_id")?;
@@ -1885,8 +1881,7 @@ impl SolutionDataset {
 
     fn parse_period2(&mut self, period_node: &Node) -> Result<()> {
         let week_id = get_child(period_node, "week_id")?;
-        let week_ending: String = get_child(period_node, "week_ending")?;
-        let week_ending = parse_datetime_to_utc(&week_ending)?;
+        let week_ending = get_period_datetime(period_node, "week_ending")?;
         let period = Period2 {
             week_id,
             week_ending,
@@ -1900,8 +1895,7 @@ impl SolutionDataset {
 
     fn parse_period3(&mut self, period_node: &Node) -> Result<()> {
         let month_id = get_child(period_node, "month_id")?;
-        let month_beginning: String = get_child(period_node, "month_beginning")?;
-        let month_beginning = parse_datetime_to_utc(&month_beginning)?;
+        let month_beginning = get_period_datetime(period_node, "month_beginning")?;
         let period = Period3 {
             month_id,
             month_beginning,
@@ -1915,8 +1909,7 @@ impl SolutionDataset {
 
     fn parse_period4(&mut self, period_node: &Node) -> Result<()> {
         let fiscal_year_id = get_child(period_node, "fiscal_year_id")?;
-        let year_ending: String = get_child(period_node, "year_ending")?;
-        let year_ending = parse_datetime_to_utc(&year_ending)?;
+        let year_ending = get_period_datetime(period_node, "year_ending")?;
         let period = Period4 {
             fiscal_year_id,
             year_ending,
@@ -1930,8 +1923,7 @@ impl SolutionDataset {
 
     fn parse_period6(&mut self, period_node: &Node) -> Result<()> {
         let hour_id = get_child(period_node, "hour_id")?;
-        let datetime: String = get_child(period_node, "datetime")?;
-        let datetime = parse_datetime_to_utc(&datetime)?;
+        let datetime = get_period_datetime(period_node, "datetime")?;
         let period = Period6 { hour_id, datetime };
         self.period
             .get_mut("hour")
@@ -1942,8 +1934,7 @@ impl SolutionDataset {
 
     fn parse_period7(&mut self, period_node: &Node) -> Result<()> {
         let quarter_id = get_child(period_node, "quarter_id")?;
-        let quarter_beginning: String = get_child(period_node, "quarter_beginning")?;
-        let quarter_beginning = parse_datetime_to_utc(&quarter_beginning)?;
+        let quarter_beginning = get_period_datetime(period_node, "quarter_beginning")?;
         let period = Period7 {
             quarter_id,
             quarter_beginning,
@@ -5619,15 +5610,21 @@ where
         .map_err(|_| eyre!("Invalid value for {}: {:?}", tag_name, node))
 }
 
-fn parse_datetime_to_utc(input: &str) -> Result<chrono::DateTime<chrono::Utc>> {
-    // Try parsing with timezone first
-    if let Ok(dt_with_tz) = chrono::DateTime::parse_from_rfc3339(input) {
-        Ok(dt_with_tz.with_timezone(&chrono::Utc))
-    } else {
-        let naive = chrono::NaiveDateTime::parse_from_str(input, "%Y-%m-%dT%H:%M:%S")?;
-        Ok(chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
-            naive,
-            chrono::Utc,
-        ))
+fn get_period_datetime(node: &Node, field: &str) -> Result<chrono::DateTime<chrono::Utc>> {
+    let input: String = get_child(node, field)?;
+    if let Ok(datetime) = chrono::DateTime::parse_from_rfc3339(&input) {
+        return Ok(datetime.with_timezone(&chrono::Utc));
     }
+
+    // PLEXOS also writes day-first timestamps without offsets. Keep the existing UTC convention
+    // for both offset-free formats without guessing a locale or using the machine's time zone.
+    let datetime = chrono::NaiveDateTime::parse_from_str(&input, "%Y-%m-%dT%H:%M:%S")
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(&input, "%d/%m/%Y %H:%M:%S"))
+        .map_err(|_| {
+            eyre!(
+                "Invalid PLEXOS datetime in {}.{field}: {input:?}",
+                node.tag_name().name()
+            )
+        })?;
+    Ok(datetime.and_utc())
 }
