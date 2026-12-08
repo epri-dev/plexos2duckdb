@@ -531,10 +531,20 @@ fn convert_external_data_parquet_dir_creates_parquet_backed_data_views() {
         ],
     );
 
+    let run_dirs = std::fs::read_dir(&external_dir)
+        .expect("read external parquet root")
+        .map(|entry| entry.expect("read conversion directory entry").path())
+        .collect::<Vec<_>>();
+    let [run_dir] = run_dirs.as_slice() else {
+        panic!(
+            "expected a single conversion directory under {}",
+            external_dir.display()
+        );
+    };
     assert!(
-        external_dir.join("data").is_dir(),
+        run_dir.join("data").is_dir(),
         "expected external data directory at {}",
-        external_dir.join("data").display()
+        run_dir.join("data").display()
     );
     assert!(
         count_parquet_files(&external_dir) == 2,
@@ -545,7 +555,7 @@ fn convert_external_data_parquet_dir_creates_parquet_backed_data_views() {
         "LT__Interval__System__Batteries__Generation",
         "LT__Interval__System__Batteries__Load",
     ] {
-        let expected_parquet_path = external_dir
+        let expected_parquet_path = run_dir
             .join("data")
             .join(table)
             .join(format!("{table}.part-00001.parquet"));
@@ -586,9 +596,9 @@ fn convert_external_data_parquet_dir_creates_parquet_backed_data_views() {
         .expect("read external data root macro");
     assert_eq!(
         root,
-        external_dir
+        run_dir
             .canonicalize()
-            .expect("canonical external path")
+            .expect("canonical conversion path")
             .to_string_lossy()
             .replace('\\', "/"),
         "unexpected external data root macro value",

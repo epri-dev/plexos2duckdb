@@ -58,7 +58,7 @@ pub struct ConvertArgs {
     /// Regex matched against generated data table names; defaults to all tables
     #[arg(long)]
     pub table_name_pattern: Option<String>,
-    /// Write time series data as external Parquet files and create DuckDB views over them
+    /// Root directory for external Parquet data (one subdirectory per conversion)
     #[arg(long)]
     pub external_data_parquet_dir: Option<std::path::PathBuf>,
     /// Output format for diagnostics and results

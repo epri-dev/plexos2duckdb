@@ -2567,7 +2567,7 @@ impl SolutionDataset {
 
         let label = next_progress_step();
         Self::report_duckdb_progress(&mut progress, label);
-        Self::with_duckdb_step(
+        let external_run_dir = Self::with_duckdb_step(
             &mut progress,
             &mut step_index,
             total_steps,
@@ -2620,7 +2620,14 @@ impl SolutionDataset {
             &mut step_index,
             total_steps,
             label,
-            |_progress| Self::persist_duckdb_database(con, stage_dir, db_path, overwrite),
+            |_progress| {
+                Self::persist_duckdb_database(con, stage_dir, db_path, overwrite)?;
+                // Once the database is published, its views need these files to stay put.
+                if let Some(run_dir) = external_run_dir {
+                    let _ = run_dir.keep();
+                }
+                Ok(())
+            },
         )?;
 
         Ok(())
@@ -2668,13 +2675,12 @@ impl SolutionDataset {
         data_tables: &[&DataTable],
         db_path: &std::path::Path,
         external_data_parquet_dir: Option<&std::path::Path>,
-    ) -> Result<()> {
+    ) -> Result<Option<tempfile::TempDir>> {
         con.execute_batch("CREATE SCHEMA IF NOT EXISTS data;")?;
 
         let plans = self.build_data_table_plans(data_tables)?;
-        let total_tables = plans.len();
-        if total_tables == 0 {
-            return Ok(());
+        if plans.is_empty() {
+            return Ok(None);
         }
 
         if external_data_parquet_dir.is_none() {
@@ -2684,24 +2690,29 @@ impl SolutionDataset {
         }
 
         let staging_parent = Self::duckdb_staging_parent(db_path);
-        let external_data_parquet_dir = external_data_parquet_dir
-            .map(|path| Self::resolve_external_data_parquet_dir(db_path, path))
-            .transpose()?;
         let materialized_period_data = self.materialize_compressed_period_data_for_plans(
             &plans,
             staging_parent.as_path(),
             progress,
         )?;
 
-        if let Some(external_data_parquet_dir) = external_data_parquet_dir.as_deref() {
+        if let Some(external_data_parquet_dir) = external_data_parquet_dir {
+            let parent =
+                Self::resolve_external_data_parquet_dir(db_path, external_data_parquet_dir)?;
+            std::fs::create_dir_all(&parent)?;
+            // Each staged database gets its own files, even when the parent directory is shared.
+            let run_dir = tempfile::Builder::new()
+                .prefix("plexos2duckdb-data-")
+                .tempdir_in(parent)?;
             self.populate_table_data_external_parquet(
                 con,
                 plans,
                 data_write_threads,
-                external_data_parquet_dir,
+                run_dir.path(),
                 materialized_period_data.as_ref(),
                 progress,
-            )
+            )?;
+            Ok(Some(run_dir))
         } else {
             self.populate_table_data_direct(
                 con,
@@ -2709,7 +2720,8 @@ impl SolutionDataset {
                 data_write_threads,
                 materialized_period_data.as_ref(),
                 progress,
-            )
+            )?;
+            Ok(None)
         }
     }
 
@@ -3150,7 +3162,7 @@ impl SolutionDataset {
         con: &mut duckdb::Connection,
         plans: Vec<DataTableWritePlan>,
         configured_threads: Option<usize>,
-        external_data_parquet_dir: &std::path::Path,
+        run_dir: &std::path::Path,
         materialized_period_data: Option<&MaterializedPeriodDataFiles>,
         progress: &mut Option<&mut dyn FnMut(DuckdbProgress)>,
     ) -> Result<()> {
@@ -3180,8 +3192,7 @@ impl SolutionDataset {
             }));
         }
 
-        std::fs::create_dir_all(external_data_parquet_dir)?;
-        let parquet_root = external_data_parquet_dir.canonicalize()?;
+        let parquet_root = run_dir.canonicalize()?;
         let worker_dir = parquet_root.join("data");
         std::fs::create_dir_all(&worker_dir)?;
         let queue = DataWriteQueue::new(plans);
