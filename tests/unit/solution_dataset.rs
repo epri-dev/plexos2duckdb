@@ -2,23 +2,22 @@ use super::*;
 use std::io::{Read as _, Write as _};
 
 #[test]
-fn table_units_use_the_last_index_and_validate_earlier_units() -> Result<()> {
+fn table_units_use_the_last_offset_and_validate_units() -> Result<()> {
     let mut dataset = SolutionDataset::default()
         .with_zip_file("tests/data/plexos-solution-files/Model_Base_LT_Solution.zip")?;
-    let (table_name, indexes) = dataset
-        .table_key_index_mapping
+    let table = dataset
+        .data_tables
         .iter()
-        .filter(|(_, indexes)| indexes.len() > 1)
-        .min_by(|left, right| left.0.cmp(right.0))
-        .map(|(name, indexes)| (name.clone(), indexes.clone()))
+        .filter(|table| table.index_ids.len() > 1)
+        .min_by(|left, right| left.name.cmp(&right.name))
         .ok_or_else(|| eyre!("fixture needs a table with multiple keys"))?;
-    dataset.key_index = indexes
+    let table_name = table.name.clone();
+    let property_id = table.key.property_id;
+    dataset.key_index = table
+        .index_ids
         .iter()
         .map(|index| dataset.key_index[*index].clone())
         .collect();
-    let first_key = dataset.key_index.first().expect("multiple indexes").key_id;
-    let last_key = dataset.key_index.last().expect("multiple indexes").key_id;
-    assert_ne!(first_key, last_key);
     let unit_id = i64::MAX;
     assert!(
         dataset
@@ -33,32 +32,23 @@ fn table_units_use_the_last_index_and_validate_earlier_units() -> Result<()> {
             )
             .is_none()
     );
-    let mut property = dataset
-        .property(dataset.key(last_key)?.property_id)?
-        .clone();
-    property.property_id = i64::MAX;
+    let property = dataset
+        .property
+        .get_mut(&property_id)
+        .expect("source property exists");
     property.unit_id = unit_id;
     property.summary_unit_id = unit_id;
-    assert!(
-        dataset
-            .property
-            .insert(property.property_id, property)
-            .is_none()
-    );
-    dataset
-        .key
-        .get_mut(&last_key)
-        .expect("source key exists")
-        .property_id = i64::MAX;
     let final_offset = 17;
     dataset
         .key_index
         .last_mut()
         .expect("multiple indexes")
         .period_offset = final_offset;
-    dataset.update_table_key_indexes_mapping()?;
+    dataset.update_data_tables()?;
+    assert_eq!(dataset.data_tables.len(), 1);
+    assert_eq!(dataset.data_tables[0].name, table_name);
     assert_eq!(
-        dataset.table_key_index_mapping[&table_name],
+        dataset.data_tables[0].index_ids,
         (0..dataset.key_index.len()).collect::<Vec<_>>()
     );
     assert_eq!(
@@ -66,31 +56,14 @@ fn table_units_use_the_last_index_and_validate_earlier_units() -> Result<()> {
         Some(&("last-unit".to_owned(), final_offset))
     );
 
-    let missing_unit = i64::MAX - 1;
+    assert!(dataset.unit.shift_remove(&unit_id).is_some());
     let expected_error = dataset
-        .unit(missing_unit)
+        .unit(unit_id)
         .expect_err("unit must be absent")
         .to_string();
-    let mut property = dataset
-        .property(dataset.key(first_key)?.property_id)?
-        .clone();
-    property.property_id = i64::MAX - 1;
-    property.unit_id = missing_unit;
-    property.summary_unit_id = missing_unit;
-    assert!(
-        dataset
-            .property
-            .insert(property.property_id, property)
-            .is_none()
-    );
-    dataset
-        .key
-        .get_mut(&first_key)
-        .expect("source key exists")
-        .property_id = i64::MAX - 1;
     let error = dataset
-        .update_table_key_indexes_mapping()
-        .expect_err("an earlier missing unit must fail");
+        .update_data_tables()
+        .expect_err("a missing unit must fail");
     assert_eq!(error.to_string(), expected_error);
     Ok(())
 }
@@ -136,15 +109,12 @@ fn shuffled_key_records_produce_the_same_mapping_and_missing_keys_fail() -> Resu
     }
     shuffled_text.push_str(&text[previous_end..]);
     let mut shuffled = SolutionDataset::default().with_xml_string(&shuffled_text)?;
-    assert_eq!(
-        ordered.table_key_index_mapping,
-        shuffled.table_key_index_mapping
-    );
+    assert_eq!(ordered.data_tables, shuffled.data_tables);
     assert_eq!(ordered.table_units_mapping, shuffled.table_units_mapping);
     let missing = shuffled.key_index[0].key_id;
     assert!(shuffled.key.shift_remove(&missing).is_some());
     let error = shuffled
-        .update_table_key_indexes_mapping()
+        .update_data_tables()
         .expect_err("missing source key must fail");
     assert_eq!(error.to_string(), format!("Key with {missing} not found"));
     Ok(())
@@ -267,10 +237,33 @@ fn repeated_key_reads_each_period_and_report_rows_are_not_duplicated() -> Result
                 weight: 0.75,
             },
         ],
-        table_key_index_mapping: std::collections::HashMap::from([
-            ("ST__Day__Fixture__Metric".to_owned(), vec![0]),
-            ("ST__Year__Fixture__Metric".to_owned(), vec![1]),
-        ]),
+        data_tables: [(1, "Day"), (4, "Year")]
+            .into_iter()
+            .enumerate()
+            .map(|(index_id, (period_type_id, period))| {
+                let (parent_class, collection, property) = ("System", "Fixture", "Metric");
+                let report_path =
+                    ["ST", period, parent_class, collection, property].map(str::to_owned);
+                DataTable {
+                    key: DataTableKey {
+                        phase_id: 4,
+                        period_type_id,
+                        collection_id: 1,
+                        property_id: 4,
+                        is_summary: true,
+                    },
+                    name: report_path.join("__"),
+                    report_path,
+                    parent_class_id: 1,
+                    parent_class: parent_class.to_owned(),
+                    child_class_id: 2,
+                    child_class: "Fixture".to_owned(),
+                    collection: collection.to_owned(),
+                    property: property.to_owned(),
+                    index_ids: vec![index_id],
+                }
+            })
+            .collect(),
         ..Default::default()
     }
     .with_period_data(period_data);
@@ -278,8 +271,11 @@ fn repeated_key_reads_each_period_and_report_rows_are_not_duplicated() -> Result
     dataset.to_duckdb(&path).with_data_write_threads(2).run()?;
     let con = duckdb::Connection::open(path)?;
     for (table, expected) in [
-        ("ST__Day__Fixture__Metric", vec![(4_i64, 10.0), (5, 20.0)]),
-        ("ST__Year__Fixture__Metric", vec![(1, 30.0)]),
+        (
+            "ST__Day__System__Fixture__Metric",
+            vec![(4_i64, 10.0), (5, 20.0)],
+        ),
+        ("ST__Year__System__Fixture__Metric", vec![(1, 30.0)]),
     ] {
         let actual = con
             .prepare(&format!(

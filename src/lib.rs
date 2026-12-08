@@ -556,12 +556,26 @@ struct KeyIndex {
 }
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
-struct TableMetadataCacheKey {
+struct DataTableKey {
     phase_id: i64,
     period_type_id: i64,
     collection_id: i64,
     property_id: i64,
     is_summary: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DataTable {
+    key: DataTableKey,
+    name: String,
+    report_path: [String; 5],
+    parent_class_id: i64,
+    parent_class: String,
+    child_class_id: i64,
+    child_class: String,
+    collection: String,
+    property: String,
+    index_ids: Vec<usize>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -871,7 +885,7 @@ pub struct SolutionDataset {
     plexos_param_xml: Option<String>,
     // calculated fields
     timestamp_block: std::collections::HashMap<String, Vec<(chrono::DateTime<chrono::Utc>, i64)>>,
-    table_key_index_mapping: std::collections::HashMap<String, Vec<usize>>,
+    data_tables: Vec<DataTable>,
     table_units_mapping: std::collections::HashMap<String, (String, i64)>,
 }
 
@@ -1439,8 +1453,8 @@ impl SolutionDataset {
         self.update_timestamp_block()?;
         Self::report_progress(&mut report, "Updating collection membership counts");
         self.update_collection_membership_count()?;
-        Self::report_progress(&mut report, "Indexing table key mappings");
-        self.update_table_key_indexes_mapping()?;
+        Self::report_progress(&mut report, "Grouping data tables");
+        self.update_data_tables()?;
 
         Ok(self)
     }
@@ -2158,13 +2172,9 @@ impl SolutionDataset {
         Ok(())
     }
 
-    fn update_table_key_indexes_mapping(&mut self) -> Result<()> {
-        let mut tables: indexmap::IndexMap<String, Vec<usize>> = Default::default();
-        let mut table_positions: std::collections::HashMap<
-            TableMetadataCacheKey,
-            usize,
-            ahash::RandomState,
-        > = Default::default();
+    fn update_data_tables(&mut self) -> Result<()> {
+        let mut groups: indexmap::IndexMap<DataTableKey, Vec<usize>, ahash::RandomState> =
+            Default::default();
         let mut keys = self.key.values().peekable();
 
         for (index_id, ki) in self.key_index.iter().enumerate() {
@@ -2178,73 +2188,93 @@ impl SolutionDataset {
                 .filter(|key| key.key_id == key_id)
                 .ok_or_else(|| eyre!("Key with {key_id} not found"))?;
             let membership = self.membership(key.membership_id)?;
-            let cache_key = TableMetadataCacheKey {
+            let table_key = DataTableKey {
                 phase_id: key.phase_id,
                 period_type_id: ki.period_type_id,
                 collection_id: membership.collection_id,
                 property_id: key.property_id,
                 is_summary: key.is_summary,
             };
-
-            let table_position = *match table_positions.entry(cache_key) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    let phase_name = self.phase_name(cache_key.phase_id);
-                    let period_name = self.period_name(cache_key.period_type_id);
-                    let collection = self.collection(cache_key.collection_id)?;
-                    let property = self.property(cache_key.property_id)?;
-                    let property_name = if cache_key.is_summary {
-                        property.summary_name()
-                    } else {
-                        property.property_name()
-                    };
-                    let unit_id = if property.is_summary {
-                        property.summary_unit_id
-                    } else {
-                        property.unit_id
-                    };
-                    self.unit(unit_id)?;
-                    let table_name = format!(
-                        "{phase_name}__{period_name}__{}__{property_name}",
-                        collection.name
-                    )
-                    .replace(" ", "_")
-                    .replace("-", "_");
-
-                    let table_entry = tables.entry(table_name);
-                    let table_position = table_entry.index();
-                    table_entry.or_default();
-                    entry.insert(table_position)
-                },
-            };
-            let (_, index_ids) = tables
-                .get_index_mut(table_position)
-                .ok_or_else(|| eyre!("Table position {table_position} not found"))?;
-            index_ids.push(index_id);
+            // Distinct source series can have identical labels, so group by IDs first.
+            groups.entry(table_key).or_default().push(index_id);
         }
-        let key_indexes_mapping: std::collections::HashMap<String, Vec<usize>> =
-            tables.into_iter().collect();
-        let mut units_mapping = std::collections::HashMap::with_capacity(key_indexes_mapping.len());
-        for (table_name, index_ids) in &key_indexes_mapping {
+
+        let mut data_tables = Vec::with_capacity(groups.len());
+        let mut units_mapping = std::collections::HashMap::with_capacity(groups.len());
+        let mut used_names = std::collections::HashMap::with_capacity(groups.len());
+        for (table_key, index_ids) in groups {
+            let phase_name = self.phase_name(table_key.phase_id);
+            let period_name = self.period_name(table_key.period_type_id);
+            let collection = self.collection(table_key.collection_id)?;
+            let parent_class = self.class(collection.parent_class_id)?;
+            let child_class = self.class(collection.child_class_id)?;
+            let property = self.property(table_key.property_id)?;
+            let property_name = if table_key.is_summary {
+                property.summary_name()
+            } else {
+                property.property_name()
+            };
+
+            let report_path = [
+                phase_name,
+                period_name,
+                &parent_class.name,
+                &collection.name,
+                property_name,
+            ]
+            .map(Self::result_name_segment);
+            if report_path.iter().any(String::is_empty) {
+                return Err(eyre!("Empty result table name segment for {table_key:?}"));
+            }
+            let name = report_path.join("__");
+
+            // DuckDB folds ASCII case even for quoted identifiers.
+            if let Some(previous_key) = used_names.insert(name.to_ascii_lowercase(), table_key) {
+                return Err(eyre!(
+                    "Result table name '{name}' is ambiguous: {previous_key:?} and {table_key:?}"
+                ));
+            }
+
             let index_id = index_ids
                 .last()
-                .ok_or_else(|| eyre!("No key indexes for {table_name}"))?;
-            let index = self.key_index(*index_id)?;
-            let key = self.key(index.key_id)?;
-            let property = self.property(key.property_id)?;
+                .ok_or_else(|| eyre!("No key indexes for {name}"))?;
             let unit_id = if property.is_summary {
                 property.summary_unit_id
             } else {
                 property.unit_id
             };
             units_mapping.insert(
-                table_name.clone(),
-                (self.unit(unit_id)?.value.clone(), index.period_offset),
+                name.clone(),
+                (
+                    self.unit(unit_id)?.value.clone(),
+                    self.key_index(*index_id)?.period_offset,
+                ),
             );
+            data_tables.push(DataTable {
+                key: table_key,
+                name,
+                report_path,
+                parent_class_id: parent_class.class_id,
+                parent_class: parent_class.name.clone(),
+                child_class_id: child_class.class_id,
+                child_class: child_class.name.clone(),
+                collection: collection.name.clone(),
+                property: property_name.to_owned(),
+                index_ids,
+            });
         }
-        self.table_key_index_mapping = key_indexes_mapping;
+        self.data_tables = data_tables;
         self.table_units_mapping = units_mapping;
         Ok(())
+    }
+
+    fn result_name_segment(label: &str) -> String {
+        // Reserve double underscores for path boundaries, even when labels contain repeated separators.
+        label
+            .split(|c: char| c.is_whitespace() || c == '-' || c == '_')
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("_")
     }
 
     pub fn to_duckdb<P: AsRef<std::path::Path>>(&self, db_path: P) -> DuckdbBuilder<'_> {
@@ -2260,6 +2290,14 @@ impl SolutionDataset {
         external_data_parquet_dir: Option<&std::path::Path>,
     ) -> Result<()> {
         let db_path = db_path.as_ref();
+        // Use the same selection for the storage, report views, and result catalog.
+        let data_tables = self
+            .data_tables
+            .iter()
+            .filter(|table| {
+                data_table_name_pattern.is_none_or(|pattern| pattern.is_match(&table.name))
+            })
+            .collect::<Vec<_>>();
         let progress_steps = Self::duckdb_progress_step_plan();
         let total_steps = progress_steps.len();
         let mut progress_steps_iter = progress_steps.iter();
@@ -2543,7 +2581,7 @@ impl SolutionDataset {
                     &mut con,
                     progress,
                     data_write_threads,
-                    data_table_name_pattern,
+                    &data_tables,
                     db_path,
                     external_data_parquet_dir,
                 )
@@ -2571,8 +2609,8 @@ impl SolutionDataset {
             total_steps,
             label,
             |_progress| {
-                self.create_report_views(&mut con, data_table_name_pattern)?;
-                Ok(())
+                self.populate_result_tables(&mut con, &data_tables)?;
+                self.create_report_views(&mut con, &data_tables)
             },
         )?;
 
@@ -2621,7 +2659,7 @@ impl SolutionDataset {
             "Writing timestamp blocks",
             "Writing time series data",
             "Creating processed views",
-            "Creating report views",
+            "Creating result catalog and report views",
             "Persisting DuckDB database",
         ]
     }
@@ -2631,13 +2669,13 @@ impl SolutionDataset {
         con: &mut duckdb::Connection,
         progress: &mut Option<&mut dyn FnMut(DuckdbProgress)>,
         data_write_threads: Option<usize>,
-        data_table_name_pattern: Option<&regex::Regex>,
+        data_tables: &[&DataTable],
         db_path: &std::path::Path,
         external_data_parquet_dir: Option<&std::path::Path>,
     ) -> Result<()> {
         con.execute_batch("CREATE SCHEMA IF NOT EXISTS data;")?;
 
-        let plans = self.build_data_table_plans(data_table_name_pattern)?;
+        let plans = self.build_data_table_plans(data_tables)?;
         let total_tables = plans.len();
         if total_tables == 0 {
             return Ok(());
@@ -2679,42 +2717,28 @@ impl SolutionDataset {
         }
     }
 
-    fn data_table_name_matches(
-        table_name: &str,
-        data_table_name_pattern: Option<&regex::Regex>,
-    ) -> bool {
-        match data_table_name_pattern {
-            Some(pattern) => pattern.is_match(table_name),
-            None => true,
-        }
-    }
-
     fn build_data_table_plans(
         &self,
-        data_table_name_pattern: Option<&regex::Regex>,
+        data_tables: &[&DataTable],
     ) -> Result<Vec<DataTableWritePlan>> {
-        let mut plans = Vec::with_capacity(self.table_key_index_mapping.len());
-        for (table_name, index_ids) in self.table_key_index_mapping.iter() {
-            if !Self::data_table_name_matches(table_name, data_table_name_pattern) {
-                continue;
-            }
-
+        let mut plans = Vec::with_capacity(data_tables.len());
+        for table in data_tables {
             let mut estimated_values = 0u128;
-            for index_id in index_ids.iter().copied() {
-                let length = self.key_index(index_id)?.length;
+            for index_id in &table.index_ids {
+                let length = self.key_index(*index_id)?.length;
                 estimated_values = estimated_values
                     .checked_add(u128::from(length))
                     .ok_or_else(|| {
                         eyre!(
                             "Estimated workload overflow for table '{}' while planning data writes",
-                            table_name
+                            table.name
                         )
                     })?;
             }
 
             plans.push(DataTableWritePlan {
-                table_name: table_name.clone(),
-                index_ids: index_ids.clone(),
+                table_name: table.name.clone(),
+                index_ids: table.index_ids.clone(),
                 estimated_values,
             });
         }
@@ -4584,34 +4608,79 @@ impl SolutionDataset {
         Ok(())
     }
 
+    fn populate_result_tables(
+        &self,
+        con: &mut duckdb::Connection,
+        data_tables: &[&DataTable],
+    ) -> Result<()> {
+        con.execute_batch(
+            "CREATE TABLE processed.result_tables (
+                table_name VARCHAR PRIMARY KEY,
+                report_path VARCHAR[] NOT NULL,
+                phase_id BIGINT NOT NULL,
+                phase VARCHAR NOT NULL,
+                period_type_id BIGINT NOT NULL,
+                period VARCHAR NOT NULL,
+                parent_class_id BIGINT NOT NULL,
+                parent_class VARCHAR NOT NULL,
+                child_class_id BIGINT NOT NULL,
+                child_class VARCHAR NOT NULL,
+                collection_id BIGINT NOT NULL,
+                collection VARCHAR NOT NULL,
+                property_id BIGINT NOT NULL,
+                property VARCHAR NOT NULL,
+                is_summary BOOLEAN NOT NULL
+            );",
+        )?;
+
+        let mut appender = con.appender_to_db("result_tables", "processed")?;
+        for table in data_tables {
+            let key = table.key;
+            // Store the path separately so readers never need to parse a SQL identifier.
+            let report_path = duckdb::types::Value::List(
+                table
+                    .report_path
+                    .iter()
+                    .cloned()
+                    .map(duckdb::types::Value::Text)
+                    .collect(),
+            );
+            appender.append_row(duckdb::params![
+                table.name,
+                report_path,
+                key.phase_id,
+                self.phase_name(key.phase_id),
+                key.period_type_id,
+                self.period_name(key.period_type_id),
+                table.parent_class_id,
+                table.parent_class,
+                table.child_class_id,
+                table.child_class,
+                key.collection_id,
+                table.collection,
+                key.property_id,
+                table.property,
+                key.is_summary,
+            ])?;
+        }
+        appender.flush()?;
+        Ok(())
+    }
+
     fn create_report_views(
         &self,
         con: &mut duckdb::Connection,
-        data_table_name_pattern: Option<&regex::Regex>,
+        data_tables: &[&DataTable],
     ) -> Result<()> {
         con.execute_batch("CREATE SCHEMA IF NOT EXISTS report;")?;
 
-        for (table_name, index_ids) in &self.table_key_index_mapping {
-            if !Self::data_table_name_matches(table_name, data_table_name_pattern) {
-                continue;
-            }
-            let index_id = index_ids
-                .first()
-                .ok_or_else(|| eyre!("No key indexes for {table_name}"))?;
-            let phase_id = self.key(self.key_index(*index_id)?.key_id)?.phase_id;
-
-            let phase_name = table_name
-                .split("__")
-                .next()
-                .ok_or_else(|| eyre!("Phase name not found"))?;
-            let period_name = table_name
-                .split("__")
-                .nth(1)
-                .ok_or_else(|| eyre!("Period name not found"))?;
-            let property_name = table_name
-                .split("__")
-                .nth(3)
-                .ok_or_else(|| eyre!("Property name not found"))?;
+        for table in data_tables {
+            let phase_id = table.key.phase_id;
+            let phase_name = self.phase_name(phase_id);
+            let period_name = self.period_name(table.key.period_type_id);
+            let table_ident = Self::quote_ident(&table.name);
+            let [.., property_segment] = &table.report_path;
+            let property_name = Self::sql_string_literal(property_segment);
             let timestamp_block_name = format!("{phase_name}__{period_name}");
             let (timestamp_select, timestamp_join, timestamp_order) = if self
                 .timestamp_block
@@ -4635,19 +4704,21 @@ impl SolutionDataset {
                     "d.block_id",
                 )
             };
+            // System is a parent too, so consumers can use the same columns in every report.
             con.execute_batch(&format!(
                 "
-                CREATE VIEW report.\"{table_name}\" AS SELECT
+                CREATE VIEW report.{table_ident} AS SELECT
                   d.band_id AS band,
                   s.sample_name,
-                  m.child_name AS name,
+                  m.parent_name,
+                  m.child_name,
                   m.child_category AS category,
                   {timestamp_select}
                   '{property_name}' AS property,
                   d.value AS value,
                   pr.unit AS unit,
                   FROM
-                    data.\"{table_name}\" d
+                    data.{table_ident} d
                     LEFT JOIN (
                       SELECT sample_id, sample_name
                       FROM raw.samples
@@ -5105,10 +5176,10 @@ mod tests {
 
     fn file_period_table_specs() -> [(&'static str, [f64; 3]); 4] {
         [
-            ("ST__Interval__FileFixture__MetricA", [1.0, 2.5, 3.75]),
-            ("ST__Interval__FileFixture__MetricB", [10.0, 11.5, 12.75]),
-            ("ST__Interval__FileFixture__MetricC", [20.0, 21.5, 22.75]),
-            ("ST__Interval__FileFixture__MetricD", [30.0, 31.5, 32.75]),
+            ("MetricA", [1.0, 2.5, 3.75]),
+            ("MetricB", [10.0, 11.5, 12.75]),
+            ("MetricC", [20.0, 21.5, 22.75]),
+            ("MetricD", [30.0, 31.5, 32.75]),
         ]
     }
 
@@ -5121,10 +5192,10 @@ mod tests {
 
         let mut key = indexmap::IndexMap::with_hasher(ahash::RandomState::new());
         let mut key_index = Vec::new();
-        let mut table_key_index_mapping = std::collections::HashMap::new();
+        let mut data_tables = Vec::new();
         let mut byte_position = 0u64;
 
-        for (table_idx, (table_name, values)) in file_period_table_specs().into_iter().enumerate() {
+        for (table_idx, (property, values)) in file_period_table_specs().into_iter().enumerate() {
             for value in values {
                 bin_file.write_all(&value.to_le_bytes())?;
             }
@@ -5133,6 +5204,7 @@ mod tests {
             let sample_id = 200 + i64::try_from(table_idx)?;
             let band_id = 300 + i64::try_from(table_idx)?;
             let membership_id = 400 + i64::try_from(table_idx)?;
+            let property_id = 500 + i64::try_from(table_idx)?;
             let period_offset = i64::try_from(table_idx)? * 10;
             key.insert(
                 key_id,
@@ -5143,7 +5215,7 @@ mod tests {
                     band_id,
                     membership_id,
                     model_id: 1,
-                    property_id: 500 + i64::try_from(table_idx)?,
+                    property_id,
                     sample_id,
                     timeslice_id: 0,
                 },
@@ -5156,7 +5228,27 @@ mod tests {
                 position: byte_position,
                 period_offset,
             });
-            table_key_index_mapping.insert(table_name.to_string(), vec![index_id]);
+            let (parent_class, collection) = ("System", "FileFixture");
+            let report_path =
+                ["ST", "Interval", parent_class, collection, property].map(str::to_owned);
+            data_tables.push(DataTable {
+                key: DataTableKey {
+                    phase_id: 4,
+                    period_type_id: 0,
+                    collection_id: 1,
+                    property_id,
+                    is_summary: false,
+                },
+                name: report_path.join("__"),
+                report_path,
+                parent_class_id: 1,
+                parent_class: parent_class.to_owned(),
+                child_class_id: 2,
+                child_class: "FileFixture".to_owned(),
+                collection: collection.to_owned(),
+                property: property.to_owned(),
+                index_ids: vec![index_id],
+            });
             let bytes_written = u64::try_from(values.len())?
                 .checked_mul(8)
                 .ok_or_else(|| eyre!("test BIN byte length overflow"))?;
@@ -5188,7 +5280,7 @@ mod tests {
                 .map(|(period_type_id, file)| (period_type_id, PeriodData::File(file)))
                 .collect(),
             timestamp_block,
-            table_key_index_mapping,
+            data_tables,
             ..Default::default()
         };
 
@@ -5205,15 +5297,16 @@ mod tests {
 
     fn assert_file_period_data(db_path: &std::path::Path) -> Result<()> {
         let con = duckdb::Connection::open(db_path)?;
-        for (table_idx, (table_name, expected_values)) in
+        for (table_idx, (property, expected_values)) in
             file_period_table_specs().into_iter().enumerate()
         {
+            let table_name = format!("ST__Interval__System__FileFixture__{property}");
             let key_id = 100 + i64::try_from(table_idx)?;
             let sample_id = 200 + i64::try_from(table_idx)?;
             let band_id = 300 + i64::try_from(table_idx)?;
             let membership_id = 400 + i64::try_from(table_idx)?;
             let period_offset = i64::try_from(table_idx)? * 10;
-            let table_ident = SolutionDataset::quote_ident(table_name);
+            let table_ident = SolutionDataset::quote_ident(&table_name);
             let mut stmt = con.prepare(&format!(
                 "SELECT key_id, sample_id, band_id, membership_id, block_id, value
                  FROM data.{table_ident}

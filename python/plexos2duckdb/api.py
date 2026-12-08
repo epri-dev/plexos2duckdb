@@ -17,27 +17,27 @@ class PLEXOS2DuckDBError(RuntimeError):
     """Raised when the plexos2duckdb CLI returns an error."""
 
 
-def _build_report_tree(view_names: list[str]) -> ReportTree:
-    """Build a Phase → Period → Class → Property view-name hierarchy."""
+def _build_report_tree(entries: list[tuple[str, list[str]]]) -> ReportTree:
+    """Build the report hierarchy from explicit paths in the result catalog."""
     tree: ReportTree = {}
-    # View names in the `report` schema follow the convention
-    # `{Phase}__{Period}__{Class}__{Property}`, e.g. `LT__Interval__Generators__Generation`.
-    _REPORT_VIEW_SEGMENTS = 4
-
-    for view_name in view_names:
-        parts = view_name.split("__")
-        if len(parts) != _REPORT_VIEW_SEGMENTS:
-            continue
+    for table_name, path in entries:
+        if not path or any(not segment for segment in path):
+            raise PLEXOS2DuckDBError(f"Empty report path segment for {table_name!r}")
 
         node = tree
-        for segment in parts[:-1]:
+        for segment in path[:-1]:
             child = node.setdefault(segment, {})
             if isinstance(child, str):
-                # Defensive: valid four-segment names should never produce this.
-                raise ValueError(f"Conflicting report path in {view_name!r}")
+                raise PLEXOS2DuckDBError(
+                    f"Conflicting report path for {table_name!r}: {path!r}"
+                )
             node = child
 
-        node[parts[-1]] = view_name
+        if path[-1] in node:
+            raise PLEXOS2DuckDBError(
+                f"Conflicting report path for {table_name!r}: {path!r}"
+            )
+        node[path[-1]] = table_name
 
     return tree
 
@@ -46,15 +46,15 @@ class ReportAccessor:
     """Dot-access wrapper for the ``report`` schema.
 
     Instances are returned from :attr:`PLEXOS2DuckDB.report` and expose the
-    view hierarchy `Phase.Period.Class.Property`. Intermediate attributes
-    return another :class:`ReportAccessor` scoped to that prefix, and leaf
-    attributes return a :class:`duckdb.DuckDBPyRelation` for the fully
-    qualified view (i.e. ``SELECT * FROM report."{view_name}"``).
+    catalog hierarchy `Phase.Period.ParentClass.Collection.Property`.
+    Intermediate attributes return another :class:`ReportAccessor` scoped to
+    that prefix, and leaf attributes return a :class:`duckdb.DuckDBPyRelation`
+    for the fully qualified view (i.e. ``SELECT * FROM report."{view_name}"``).
 
     Example:
 
         >>> with client as db:
-        ...     gen = db.report.LT.Interval.Generators.Generation
+        ...     gen = db.report.LT.Interval.System.Generators.Generation
         ...     gen.limit(5).df()
     """
 
@@ -191,16 +191,19 @@ class PLEXOS2DuckDB:
         """Dot-access entry point for views in the ``report`` schema.
 
         Requires an open managed connection (see :meth:`open` or use this
-        client as a context manager). Snapshots the current list of
-        ``report`` views once per access.
+        client as a context manager). Reads the result catalog once per access.
         """
         connection = self.connection
-        rows = connection.execute(
-            "SELECT table_name FROM information_schema.tables "
-            "WHERE table_schema = 'report' ORDER BY table_name"
-        ).fetchall()
-        view_names = [row[0] for row in rows]
-        return ReportAccessor(connection, _build_report_tree(view_names))
+        try:
+            rows = connection.execute(
+                "SELECT table_name, report_path FROM processed.result_tables ORDER BY table_name"
+            ).fetchall()
+        except duckdb.CatalogException as error:
+            raise PLEXOS2DuckDBError(
+                "The database has no processed.result_tables catalog. "
+                "Reconvert the original PLEXOS solution with the updated converter."
+            ) from error
+        return ReportAccessor(connection, _build_report_tree(rows))
 
     @property
     def inventory(self) -> Table:

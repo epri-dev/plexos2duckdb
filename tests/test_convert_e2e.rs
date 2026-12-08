@@ -44,7 +44,8 @@ const EXPECTED_TIMESTAMP_BLOCK_COLUMNS: &[&str] = &["block_id", "datetime", "int
 const EXPECTED_REPORT_COLUMNS: &[&str] = &[
     "band",
     "sample_name",
-    "name",
+    "parent_name",
+    "child_name",
     "category",
     "timestamp",
     "interval_length",
@@ -527,7 +528,7 @@ fn convert_external_data_parquet_dir_creates_parquet_backed_data_views() {
         &output_path,
         &[
             "--table-name-pattern",
-            "^LT__Interval__Batteries__(Generation|Load)$",
+            "^LT__Interval__System__Batteries__(Generation|Load)$",
             "--external-data-parquet-dir",
             external_dir_arg.as_str(),
         ],
@@ -544,8 +545,8 @@ fn convert_external_data_parquet_dir_creates_parquet_backed_data_views() {
         external_dir.display()
     );
     for table in [
-        "LT__Interval__Batteries__Generation",
-        "LT__Interval__Batteries__Load",
+        "LT__Interval__System__Batteries__Generation",
+        "LT__Interval__System__Batteries__Load",
     ] {
         let expected_parquet_path = external_dir
             .join("data")
@@ -560,8 +561,8 @@ fn convert_external_data_parquet_dir_creates_parquet_backed_data_views() {
 
     let con = open_connection(&output_path);
     let expected_tables = vec![
-        "LT__Interval__Batteries__Generation".to_string(),
-        "LT__Interval__Batteries__Load".to_string(),
+        "LT__Interval__System__Batteries__Generation".to_string(),
+        "LT__Interval__System__Batteries__Load".to_string(),
     ];
     assert_eq!(
         fetch_table_names(&con, "data", "BASE TABLE"),
@@ -598,7 +599,7 @@ fn convert_external_data_parquet_dir_creates_parquet_backed_data_views() {
 
     let count: i64 = con
         .query_row(
-            "SELECT COUNT(*) FROM data.\"LT__Interval__Batteries__Generation\"",
+            "SELECT COUNT(*) FROM data.\"LT__Interval__System__Batteries__Generation\"",
             [],
             |row| row.get(0),
         )
@@ -619,12 +620,12 @@ fn convert_filters_generated_data_tables_by_pattern() {
         &output_path,
         &[
             "--table-name-pattern",
-            "^LT__Interval__Batteries__Generation$",
+            "^LT__Interval__System__Batteries__Generation$",
         ],
     );
     let con = open_connection(&output_path);
 
-    let expected_tables = vec!["LT__Interval__Batteries__Generation".to_string()];
+    let expected_tables = vec!["LT__Interval__System__Batteries__Generation".to_string()];
     assert_eq!(
         fetch_table_names(&con, "data", "BASE TABLE"),
         expected_tables,
@@ -638,7 +639,7 @@ fn convert_filters_generated_data_tables_by_pattern() {
 
     let count: i64 = con
         .query_row(
-            "SELECT COUNT(*) FROM data.\"LT__Interval__Batteries__Generation\"",
+            "SELECT COUNT(*) FROM data.\"LT__Interval__System__Batteries__Generation\"",
             [],
             |row| row.get(0),
         )
@@ -701,9 +702,9 @@ fn lt_solution_preserves_observed_table_shapes() {
     let data_tables = fetch_table_names(&con, "data", "BASE TABLE");
     assert_eq!(data_tables.len(), 48, "unexpected LT data table count");
     for table in [
-        "LT__Interval__Batteries__Generation",
-        "LT__Interval__Batteries__Load",
-        "LT__Interval__Batteries__Net_Generation",
+        "LT__Interval__System__Batteries__Generation",
+        "LT__Interval__System__Batteries__Load",
+        "LT__Interval__System__Batteries__Net_Generation",
     ] {
         assert_columns_exact(
             &fetch_column_names(&con, "data", table),
@@ -725,11 +726,15 @@ fn lt_solution_preserves_observed_table_shapes() {
 
     let report_views = fetch_table_names(&con, "report", "VIEW");
     assert_eq!(report_views.len(), 48, "unexpected LT report view count");
-    assert_report_view_shape(&con, "LT__Interval__Batteries__Generation", "Generation");
-    assert_report_view_shape(&con, "LT__Interval__Batteries__Load", "Load");
     assert_report_view_shape(
         &con,
-        "LT__Interval__Batteries__Net_Generation",
+        "LT__Interval__System__Batteries__Generation",
+        "Generation",
+    );
+    assert_report_view_shape(&con, "LT__Interval__System__Batteries__Load", "Load");
+    assert_report_view_shape(
+        &con,
+        "LT__Interval__System__Batteries__Net_Generation",
         "Net_Generation",
     );
 }
@@ -772,11 +777,12 @@ fn st_solution_preserves_observed_table_shapes() {
     );
 
     let data_tables = fetch_table_names(&con, "data", "BASE TABLE");
-    assert_eq!(data_tables.len(), 77, "unexpected ST data table count");
+    // The three fuel offtake periods each have a System and a Generator table.
+    assert_eq!(data_tables.len(), 80, "unexpected ST data table count");
     for table in [
-        "ST__Interval__Batteries__Generation",
-        "ST__Interval__Batteries__Load",
-        "ST__Interval__Batteries__Net_Generation",
+        "ST__Interval__System__Batteries__Generation",
+        "ST__Interval__System__Batteries__Load",
+        "ST__Interval__System__Batteries__Net_Generation",
     ] {
         assert_columns_exact(
             &fetch_column_names(&con, "data", table),
@@ -797,12 +803,16 @@ fn st_solution_preserves_observed_table_shapes() {
     }
 
     let report_views = fetch_table_names(&con, "report", "VIEW");
-    assert_eq!(report_views.len(), 77, "unexpected ST report view count");
-    assert_report_view_shape(&con, "ST__Interval__Batteries__Generation", "Generation");
-    assert_report_view_shape(&con, "ST__Interval__Batteries__Load", "Load");
+    assert_eq!(report_views.len(), 80, "unexpected ST report view count");
     assert_report_view_shape(
         &con,
-        "ST__Interval__Batteries__Net_Generation",
+        "ST__Interval__System__Batteries__Generation",
+        "Generation",
+    );
+    assert_report_view_shape(&con, "ST__Interval__System__Batteries__Load", "Load");
+    assert_report_view_shape(
+        &con,
+        "ST__Interval__System__Batteries__Net_Generation",
         "Net_Generation",
     );
 }
@@ -846,9 +856,9 @@ fn base_solution_preserves_observed_table_shapes() {
     let data_tables = fetch_table_names(&con, "data", "BASE TABLE");
     assert_eq!(data_tables.len(), 43, "unexpected base data table count");
     for table in [
-        "ST__Day__Batteries__Generation",
-        "ST__Day__Batteries__Load",
-        "ST__Day__Batteries__Net_Generation",
+        "ST__Day__System__Batteries__Generation",
+        "ST__Day__System__Batteries__Load",
+        "ST__Day__System__Batteries__Net_Generation",
     ] {
         assert_columns_exact(
             &fetch_column_names(&con, "data", table),
@@ -870,11 +880,11 @@ fn base_solution_preserves_observed_table_shapes() {
 
     let report_views = fetch_table_names(&con, "report", "VIEW");
     assert_eq!(report_views.len(), 43, "unexpected base report view count");
-    assert_report_view_shape(&con, "ST__Day__Batteries__Generation", "Generation");
-    assert_report_view_shape(&con, "ST__Day__Batteries__Load", "Load");
+    assert_report_view_shape(&con, "ST__Day__System__Batteries__Generation", "Generation");
+    assert_report_view_shape(&con, "ST__Day__System__Batteries__Load", "Load");
     assert_report_view_shape(
         &con,
-        "ST__Interval__Regions__Unserved_Energy",
+        "ST__Interval__System__Regions__Unserved_Energy",
         "Unserved_Energy",
     );
 }
