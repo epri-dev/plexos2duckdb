@@ -23,6 +23,8 @@ pub struct Cli {
 pub enum Command {
     /// Convert a PLEXOS solution file to DuckDB
     Convert(ConvertArgs),
+    /// Summarize a PLEXOS solution without creating a database
+    PrintSummary(PrintSummaryArgs),
     /// Show operational metadata from a generated DuckDB database
     Inspect(InspectArgs),
     /// Generate shell completion scripts
@@ -47,9 +49,6 @@ pub struct ConvertArgs {
     /// Overwrite the output DuckDB file if it already exists
     #[arg(long, default_value_t = false)]
     pub force: bool,
-    /// Print a summary of the dataset
-    #[arg(long, default_value_t = false)]
-    pub print_summary: bool,
     /// Disable progress bar output
     #[arg(long, default_value_t = false)]
     pub no_progress_bar: bool,
@@ -63,6 +62,19 @@ pub struct ConvertArgs {
     #[arg(long)]
     pub external_data_parquet_dir: Option<std::path::PathBuf>,
     /// Output format for diagnostics and results
+    #[arg(long = "format-diagnostics", value_enum, default_value_t = OutputFormat::Text)]
+    pub format_diagnostics: OutputFormat,
+}
+
+#[derive(Parser, Debug)]
+pub struct PrintSummaryArgs {
+    /// Path to the PLEXOS solution XML, ZIP, or a folder containing one solution ZIP
+    #[arg(short, long)]
+    pub input: std::path::PathBuf,
+    /// Disable progress bar output
+    #[arg(long, default_value_t = false)]
+    pub no_progress_bar: bool,
+    /// Output format for the source summary
     #[arg(long = "format-diagnostics", value_enum, default_value_t = OutputFormat::Text)]
     pub format_diagnostics: OutputFormat,
 }
@@ -155,13 +167,16 @@ enum ConvertJsonEvent {
         index: usize,
         total: usize,
     },
-    Summary {
-        input: String,
-        model_name: String,
-    },
     Completed {
         output: String,
     },
+}
+
+#[derive(Debug, Serialize)]
+struct SolutionSummaryJsonOutput<'a> {
+    input: String,
+    model_name: &'a str,
+    counts: std::collections::BTreeMap<&'static str, usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -223,6 +238,36 @@ fn resolve_input_path(input: &std::path::Path) -> Result<std::path::PathBuf> {
         ));
     }
     Ok(path)
+}
+
+fn input_model_name(input_path: &std::path::Path) -> Result<&str> {
+    let file_name = input_path
+        .file_name()
+        .context("File name must exist")?
+        .to_str()
+        .context("File name must be valid UTF-8")?;
+    Ok(file_name
+        .trim_start_matches("Model ")
+        .trim_end_matches(" Solution")
+        .trim_end_matches(" Solution.zip")
+        .trim_end_matches(" Solution.xml"))
+}
+
+fn read_solution(
+    input_path: &std::path::Path,
+    model_name: &str,
+    report: &mut dyn FnMut(&str),
+) -> Result<plexos2duckdb::SolutionDataset> {
+    let dataset = plexos2duckdb::SolutionDataset::default().with_model_name(model_name.to_owned());
+    match input_path.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("zip") => {
+            dataset.with_zip_file_with_progress(input_path, report)
+        },
+        Some(ext) if ext.eq_ignore_ascii_case("xml") => {
+            dataset.with_xml_file_with_progress(input_path, report)
+        },
+        _ => Err(eyre!("Input file must have .zip or .xml extension")),
+    }
 }
 
 fn resolve_output_path(
@@ -360,6 +405,39 @@ fn print_table<const N: usize>(headers: [&str; N], rows: &[[&str; N]]) {
             }
         }
         println!();
+    }
+}
+
+fn print_solution_summary(args: PrintSummaryArgs) -> Result<()> {
+    let input_path = resolve_input_path(&args.input)?;
+    let model_name = input_model_name(&input_path)?;
+    // Keep progress on stderr so stdout contains only the requested summary.
+    let show_progress = args.format_diagnostics == OutputFormat::Text && !args.no_progress_bar;
+    let spinner = show_progress.then(ProgressBar::new_spinner);
+    if let Some(spinner) = &spinner {
+        spinner.set_style(ProgressStyle::with_template("{spinner:.green} {msg}")?);
+        spinner.enable_steady_tick(Duration::from_millis(120));
+    }
+    let dataset = read_solution(&input_path, model_name, &mut |message| {
+        if let Some(spinner) = &spinner {
+            spinner.set_message(message.to_owned());
+        }
+    });
+    if let Some(spinner) = spinner {
+        spinner.finish_and_clear();
+    }
+    let dataset = dataset?;
+
+    match args.format_diagnostics {
+        OutputFormat::Json => print_json(&SolutionSummaryJsonOutput {
+            input: input_path.display().to_string(),
+            model_name,
+            counts: dataset.summary_counts().collect(),
+        }),
+        OutputFormat::Text => {
+            dataset.with_file(&input_path).print_summary();
+            Ok(())
+        },
     }
 }
 
@@ -769,122 +847,23 @@ fn convert(args: ConvertArgs) -> Result<()> {
         }
     };
 
-    let file_name = input_path
-        .file_name()
-        .context("File name must exist")?
-        .to_str()
-        .context("File name must be valid UTF-8")?;
-    let model_name = file_name
-        .trim_start_matches("Model ")
-        .trim_end_matches(" Solution")
-        .trim_end_matches(" Solution.zip")
-        .trim_end_matches(" Solution.xml");
+    let model_name = input_model_name(&input_path)?;
+    let dataset = read_solution(&input_path, model_name, &mut report)?;
 
-    let dataset = {
-        let actual_input_path = if input_path.is_dir() {
-            let mut zip_files = std::fs::read_dir(&input_path)?
-                .filter_map(Result::ok)
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.extension()
-                        .map_or(false, |ext| ext.eq_ignore_ascii_case("zip"))
-                })
-                .collect::<Vec<_>>();
-            if zip_files.len() == 1 {
-                zip_files.remove(0)
-            } else if zip_files.is_empty() {
-                return Err(eyre!("No .zip files found in directory"));
-            } else {
-                return Err(eyre!("Multiple .zip files found in directory"));
-            }
-        } else {
-            input_path.clone()
-        };
-        if actual_input_path
-            .extension()
-            .map_or(false, |ext| ext.eq_ignore_ascii_case("zip"))
-        {
-            let mut ds = plexos2duckdb::SolutionDataset::default()
-                .with_model_name(model_name.to_string())
-                .with_zip_file_with_progress(&actual_input_path, &mut report)?;
-            let log_path = actual_input_path
-                .parent()
-                .ok_or_else(|| eyre!("Could not determine parent directory for input file"))?
-                .join(format!("Model ( {} ) Log.txt", model_name));
-            if log_path.exists() {
-                report("Reading simulation log");
-                let log = std::fs::read_to_string(&log_path)?;
-                ds = ds.with_simulation_log(log);
-            }
-            ds
-        } else if actual_input_path
-            .extension()
-            .map_or(false, |ext| ext.eq_ignore_ascii_case("xml"))
-        {
-            let mut ds = plexos2duckdb::SolutionDataset::default()
-                .with_model_name(model_name.to_string())
-                .with_xml_file_with_progress(&actual_input_path, &mut report)?;
-            let log_path = input_dir.join(format!("Model ( {} ) Log.txt", model_name));
-            if log_path.exists() {
-                report("Reading simulation log");
-                let log = std::fs::read_to_string(&log_path)?;
-                ds = ds.with_simulation_log(log);
-            }
-            ds
-        } else {
-            return Err(eyre!("Input file must have .zip or .xml extension"));
-        }
+    // Sidecar metadata belongs in the database, not in the parse-only summary.
+    let log_path = input_dir.join(format!("Model ( {model_name} ) Log.txt"));
+    let dataset = if log_path.exists() {
+        report("Reading simulation log");
+        dataset.with_simulation_log(std::fs::read_to_string(&log_path)?)
+    } else {
+        dataset
     };
-
     let dataset = if let Ok(run_stats) = std::fs::read_to_string(input_dir.join("runstats.json")) {
         report("Reading run stats");
         dataset.with_run_stats(run_stats)
     } else {
         dataset
     };
-
-    if args.print_summary {
-        if json_mode {
-            print_convert_json_event(ConvertJsonEvent::Summary {
-                input: input_path.display().to_string(),
-                model_name: model_name.to_string(),
-            })?;
-            return Ok(());
-        }
-        if let Some(spinner) = pb.as_ref() {
-            if !last_msg.is_empty() {
-                let now = Instant::now();
-                let delta = last_mark.map(|s| now.duration_since(s)).unwrap_or_default();
-                let line = format!("[+{:>6.2}s]", delta.as_secs_f64())
-                    .dimmed()
-                    .to_string();
-                let msg = last_msg.cyan().to_string();
-                spinner.println(format!("{line} {msg}"));
-            }
-            spinner.finish_and_clear();
-        }
-        if let Some(term) = term.as_ref() {
-            let _ = term.show_cursor();
-        }
-        if let Some(bar) = data_tables_pb.as_ref() {
-            bar.finish_and_clear();
-        }
-        if let Some(bar) = data_merge_pb.as_ref() {
-            bar.finish_and_clear();
-        }
-        for bar in worker_tables_pb.values() {
-            bar.finish_and_clear();
-        }
-        if let Some(bar) = data_rows_pb.as_ref() {
-            bar.finish_and_clear();
-        }
-        if let Some(bar) = data_parts_pb.as_ref() {
-            bar.finish_and_clear();
-        }
-        print_total_time(start_time);
-        dataset.print_summary();
-        return Ok(());
-    }
 
     report("Creating DuckDB database");
     let mut builder = dataset.to_duckdb(&output_path);
@@ -990,6 +969,7 @@ mod tests {
 pub fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Convert(args) => convert(args),
+        Command::PrintSummary(args) => print_solution_summary(args),
         Command::Inspect(args) => inspect_database(args),
         Command::Completions(args) => {
             generate_completions(args);

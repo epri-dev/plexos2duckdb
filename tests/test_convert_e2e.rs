@@ -362,19 +362,16 @@ fn print_summary_parses_fixture_without_creating_database() {
     let fixture_dir = fixture_dir();
     let temp_dir = temp_dir();
     let fixture_name = "Model_Base_Solution.zip";
-    let source_path = fixture_dir.join(fixture_name);
-    let output_path = generated_output_path(&temp_dir, fixture_name);
+    // Put the input in a temp directory so a stray output cannot affect the fixture directory.
+    let source_path = temp_dir.path().join(fixture_name);
+    std::fs::copy(fixture_dir.join(fixture_name), &source_path).expect("copy solution fixture");
+    let output_path = source_path.with_extension("duckdb");
 
     let output = Command::new(env!("CARGO_BIN_EXE_plexos2duckdb"))
-        .args([
-            "convert",
-            "--input",
-            source_path.to_str().expect("fixture path utf8"),
-            "--output",
-            output_path.to_str().expect("output path utf8"),
-            "--print-summary",
-            "--no-progress-bar",
-        ])
+        .arg("print-summary")
+        .arg("--input")
+        .arg(&source_path)
+        .arg("--no-progress-bar")
         .output()
         .expect("run plexos2duckdb summary");
 

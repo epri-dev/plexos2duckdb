@@ -5057,31 +5057,38 @@ impl SolutionDataset {
             .ok_or_else(|| eyre!("Key with {} not found", key_id))
     }
 
+    pub fn summary_counts(&self) -> impl Iterator<Item = (&'static str, usize)> {
+        // Use the same counts for the human-readable and machine-readable outputs.
+        [
+            ("models", self.model.len()),
+            ("objects", self.object.len()),
+            ("classes", self.class.len()),
+            ("categories", self.category.len()),
+            ("attributes", self.attribute.len()),
+            ("properties", self.property.len()),
+            ("units", self.unit.len()),
+            ("bands", self.band.len()),
+            ("collections", self.collection.len()),
+            ("memberships", self.membership.len()),
+            ("keys", self.key.len()),
+            ("key_indices", self.key_index.len()),
+            ("attribute_data", self.attribute_data.len()),
+            ("custom_columns", self.custom_column.len()),
+            ("samples", self.sample.len()),
+            ("timeslices", self.timeslice.len()),
+            ("memo_objects", self.memo_object.len()),
+            ("period_data", self.period_data.len()),
+            ("config", self.config.len()),
+        ]
+        .into_iter()
+    }
+
     pub fn print_summary(&self) {
         println!("Summary of PLEXOS solution dataset:");
         println!("  file: {}", self.file.display());
-        println!("  models: {}", self.model.len());
-        println!("  objects: {}", self.object.len());
-        println!("  classes: {}", self.class.len());
-        println!("  categories: {}", self.category.len());
-        println!("  attributes: {}", self.attribute.len());
-        println!("  properties: {}", self.property.len());
-        println!("  units: {}", self.unit.len());
-        println!("  bands: {}", self.band.len());
-        println!("  collections: {}", self.collection.len());
-        println!("  memberships: {}", self.membership.len());
-        println!("  keys: {}", self.key.len());
-        println!("  key indices: {}", self.key_index.len());
-        println!("  attribute data: {}", self.attribute_data.len());
-        println!("  custom columns: {}", self.custom_column.len());
-        println!("  samples: {}", self.sample.len());
-        println!("  timeslices: {}", self.timeslice.len());
-        println!("  memo objects: {}", self.memo_object.len());
-        println!("  custom columns: {}", self.custom_column.len());
-        println!("  period data: {}", self.period_data.len());
-        println!("  config: {}", self.config.len());
-        println!("  attribute data: {}", self.attribute_data.len());
-        println!("  period data: {}", self.period_data.len());
+        for (name, count) in self.summary_counts() {
+            println!("  {}: {count}", name.replace('_', " "));
+        }
     }
 }
 
