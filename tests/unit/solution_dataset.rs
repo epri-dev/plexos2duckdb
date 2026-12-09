@@ -246,7 +246,7 @@ fn repeated_key_reads_each_period_and_report_rows_are_not_duplicated() -> Result
                     ["ST", period, parent_class, collection, property].map(str::to_owned);
                 DataTable {
                     key: DataTableKey {
-                        phase_id: 4,
+                        phase: Phase::ST,
                         period_type_id,
                         collection_id: 1,
                         property_id: 4,

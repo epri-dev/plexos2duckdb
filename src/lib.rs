@@ -462,45 +462,38 @@ impl PeriodType {
     }
 }
 
-#[derive(Debug, Default, Clone)]
-struct Phase {
-    interval_id: i64,
-    period_id: i64,
+// Discriminants are PLEXOS phase IDs, which also number the t_phase_N tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Phase {
+    LT = 1,
+    PASA = 2,
+    MT = 3,
+    ST = 4,
 }
 
-#[derive(Debug, Clone)]
-enum PhaseType {
-    LT(Phase),
-    PASA(Phase),
-    MT(Phase),
-    ST(Phase),
-}
-
-impl PhaseType {
-    fn name(&self) -> String {
-        match self {
-            PhaseType::LT(_) => "LT".to_string(),
-            PhaseType::PASA(_) => "PASA".to_string(),
-            PhaseType::MT(_) => "MT".to_string(),
-            PhaseType::ST(_) => "ST".to_string(),
+impl Phase {
+    fn from_id(phase_id: i64) -> Result<Self> {
+        match phase_id {
+            1 => Ok(Self::LT),
+            2 => Ok(Self::PASA),
+            3 => Ok(Self::MT),
+            4 => Ok(Self::ST),
+            _ => Err(eyre!(
+                "Unknown phase_id {phase_id}; expected 1 (LT), 2 (PASA), 3 (MT), or 4 (ST)"
+            )),
         }
     }
 
-    fn interval_id(&self) -> i64 {
-        match self {
-            PhaseType::LT(p) => p.interval_id,
-            PhaseType::PASA(p) => p.interval_id,
-            PhaseType::MT(p) => p.interval_id,
-            PhaseType::ST(p) => p.interval_id,
-        }
+    fn id(self) -> i64 {
+        self as i64
     }
 
-    fn period_id(&self) -> i64 {
+    fn name(self) -> &'static str {
         match self {
-            PhaseType::LT(p) => p.period_id,
-            PhaseType::PASA(p) => p.period_id,
-            PhaseType::MT(p) => p.period_id,
-            PhaseType::ST(p) => p.period_id,
+            Self::LT => "LT",
+            Self::PASA => "PASA",
+            Self::MT => "MT",
+            Self::ST => "ST",
         }
     }
 }
@@ -553,7 +546,7 @@ struct KeyIndex {
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
 struct DataTableKey {
-    phase_id: i64,
+    phase: Phase,
     period_type_id: i64,
     collection_id: i64,
     property_id: i64,
@@ -868,7 +861,8 @@ pub struct SolutionDataset {
     object: indexmap::IndexMap<i64, Object>,
     period: std::collections::HashMap<String, indexmap::IndexMap<i64, PeriodType>>,
     property: indexmap::IndexMap<i64, Property>,
-    phase: std::collections::HashMap<String, indexmap::IndexMap<i64, PhaseType>>,
+    // interval_id -> period_id, for each phase that has records
+    phase: std::collections::BTreeMap<Phase, indexmap::IndexMap<i64, i64>>,
     sample: indexmap::IndexMap<i64, Sample>,
     sample_weight: Vec<SampleWeight>,
     timeslice: indexmap::IndexMap<i64, Timeslice>,
@@ -1469,9 +1463,6 @@ impl SolutionDataset {
         ] {
             self.period.entry(name.to_string()).or_default();
         }
-        for name in ["LT", "PASA", "MT", "ST"] {
-            self.phase.entry(name.to_string()).or_default();
-        }
     }
 
     fn parse_xml_record(&mut self, tag: &str, record_node: &Node) -> Result<()> {
@@ -1497,10 +1488,10 @@ impl SolutionDataset {
             "t_period_4" => self.parse_period4(record_node),
             "t_period_6" => self.parse_period6(record_node),
             "t_period_7" => self.parse_period7(record_node),
-            "t_phase_1" => self.parse_phase1(record_node),
-            "t_phase_2" => self.parse_phase2(record_node),
-            "t_phase_3" => self.parse_phase3(record_node),
-            "t_phase_4" => self.parse_phase4(record_node),
+            "t_phase_1" => self.parse_phase(Phase::LT, record_node),
+            "t_phase_2" => self.parse_phase(Phase::PASA, record_node),
+            "t_phase_3" => self.parse_phase(Phase::MT, record_node),
+            "t_phase_4" => self.parse_phase(Phase::ST, record_node),
             "t_sample" => self.parse_sample(record_node),
             "t_sample_weight" => self.parse_sample_weight(record_node),
             "t_timeslice" => self.parse_timeslice(record_node),
@@ -1950,63 +1941,13 @@ impl SolutionDataset {
         Ok(())
     }
 
-    fn parse_phase1(&mut self, phase_node: &Node) -> Result<()> {
+    fn parse_phase(&mut self, phase: Phase, phase_node: &Node) -> Result<()> {
         let interval_id = get_child(phase_node, "interval_id")?;
         let period_id = get_child(phase_node, "period_id")?;
-
-        let phase = Phase {
-            interval_id,
-            period_id,
-        };
         self.phase
-            .get_mut("LT")
-            .expect("LT records initialized")
-            .insert(phase.interval_id, PhaseType::LT(phase));
-        Ok(())
-    }
-
-    fn parse_phase2(&mut self, phase_node: &Node) -> Result<()> {
-        let interval_id = get_child(phase_node, "interval_id")?;
-        let period_id = get_child(phase_node, "period_id")?;
-
-        let phase = Phase {
-            interval_id,
-            period_id,
-        };
-        self.phase
-            .get_mut("PASA")
-            .expect("PASA records initialized")
-            .insert(phase.interval_id, PhaseType::PASA(phase));
-        Ok(())
-    }
-
-    fn parse_phase3(&mut self, phase_node: &Node) -> Result<()> {
-        let interval_id = get_child(phase_node, "interval_id")?;
-        let period_id = get_child(phase_node, "period_id")?;
-
-        let phase = Phase {
-            interval_id,
-            period_id,
-        };
-        self.phase
-            .get_mut("MT")
-            .expect("MT records initialized")
-            .insert(phase.interval_id, PhaseType::MT(phase));
-        Ok(())
-    }
-
-    fn parse_phase4(&mut self, phase_node: &Node) -> Result<()> {
-        let interval_id = get_child(phase_node, "interval_id")?;
-        let period_id = get_child(phase_node, "period_id")?;
-
-        let phase = Phase {
-            interval_id,
-            period_id,
-        };
-        self.phase
-            .get_mut("ST")
-            .expect("ST records initialized")
-            .insert(phase.interval_id, PhaseType::ST(phase));
+            .entry(phase)
+            .or_default()
+            .insert(interval_id, period_id);
         Ok(())
     }
 
@@ -2115,16 +2056,12 @@ impl SolutionDataset {
             ("Hour", Self::hour),
             ("Quarter", Self::quarter),
         ];
-        for phase_indexmap in self.phase.values() {
-            for phase_type in phase_indexmap.values() {
-                let phase_name = phase_type.name();
-                let interval_id = phase_type.interval_id();
-                let period_id = phase_type.period_id();
-
+        for (phase, interval_periods) in &self.phase {
+            for (&interval_id, &period_id) in interval_periods {
                 for (period_name, extractor) in &extractors {
                     if let Ok(period) = extractor(self, interval_id) {
                         let datetime = period.datetime();
-                        let key = format!("{}__{}", phase_name, period_name);
+                        let key = format!("{}__{}", phase.name(), period_name);
                         self.timestamp_block
                             .entry(key)
                             .or_default()
@@ -2184,7 +2121,7 @@ impl SolutionDataset {
                 .ok_or_else(|| eyre!("Key with {key_id} not found"))?;
             let membership = self.membership(key.membership_id)?;
             let table_key = DataTableKey {
-                phase_id: key.phase_id,
+                phase: Phase::from_id(key.phase_id)?,
                 period_type_id: ki.period_type_id,
                 collection_id: membership.collection_id,
                 property_id: key.property_id,
@@ -2198,7 +2135,7 @@ impl SolutionDataset {
         let mut units_mapping = std::collections::HashMap::with_capacity(groups.len());
         let mut used_names = std::collections::HashMap::with_capacity(groups.len());
         for (table_key, index_ids) in groups {
-            let phase_name = self.phase_name(table_key.phase_id);
+            let phase_name = table_key.phase.name();
             let period_name = self.period_name(table_key.period_type_id);
             let collection = self.collection(table_key.collection_id)?;
             let parent_class = self.class(collection.parent_class_id)?;
@@ -4657,8 +4594,8 @@ impl SolutionDataset {
             appender.append_row(duckdb::params![
                 table.name,
                 report_path,
-                key.phase_id,
-                self.phase_name(key.phase_id),
+                key.phase.id(),
+                key.phase.name(),
                 key.period_type_id,
                 self.period_name(key.period_type_id),
                 table.parent_class_id,
@@ -4684,8 +4621,8 @@ impl SolutionDataset {
         con.execute_batch("CREATE SCHEMA IF NOT EXISTS report;")?;
 
         for table in data_tables {
-            let phase_id = table.key.phase_id;
-            let phase_name = self.phase_name(phase_id);
+            let phase_id = table.key.phase.id();
+            let phase_name = table.key.phase.name();
             let period_name = self.period_name(table.key.period_type_id);
             let table_ident = Self::quote_ident(&table.name);
             let [.., property_segment] = &table.report_path;
@@ -5044,16 +4981,6 @@ impl SolutionDataset {
             .ok_or_else(|| eyre!("Quarter not found for {quarter_id}"))
     }
 
-    fn phase_name(&self, phase_id: i64) -> &str {
-        match phase_id {
-            1 => "LT",
-            2 => "PASA",
-            3 => "MT",
-            4 => "ST",
-            _ => "Unknown",
-        }
-    }
-
     fn period_name(&self, period_id: i64) -> &str {
         match period_id {
             0 => "Interval",
@@ -5249,7 +5176,7 @@ mod tests {
                 ["ST", "Interval", parent_class, collection, property].map(str::to_owned);
             data_tables.push(DataTable {
                 key: DataTableKey {
-                    phase_id: 4,
+                    phase: Phase::ST,
                     period_type_id: 0,
                     collection_id: 1,
                     property_id,
