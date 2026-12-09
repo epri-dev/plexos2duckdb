@@ -13,7 +13,7 @@
 
 `plexos2duckdb` is a software tool to convert PLEXOS solution files to a DuckDB database.
 
-<img width="1190" height="425" alt="image" src="https://github.com/user-attachments/assets/894d1cbb-03b5-40fd-8f1e-da41fd1b29c7" />
+<img width="1096" height="534" alt="image" src="https://github.com/user-attachments/assets/4149379e-9e97-4304-9478-72cbddcbd249" />
 
 ## Installation
 
