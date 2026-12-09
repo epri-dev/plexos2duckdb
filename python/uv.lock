@@ -67,7 +67,7 @@ wheels = [
 
 [[package]]
 name = "plexos2duckdb"
-version = "0.1.0b16"
+version = "0.1.0b17"
 source = { editable = "." }
 dependencies = [
     { name = "duckdb" },
