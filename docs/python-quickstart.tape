@@ -1,6 +1,9 @@
 # Build the current CLI and render this tape from the repository root:
 #   mise run plexos2duckdb:quickstart-image
 
+# Give the terminal content room at the edges without adding a window frame.
+Set Preset Bare
+Set Margin 24
 Set Shell "bash"
 Set Columns 86
 Set Rows 22
@@ -13,7 +16,7 @@ Env UV_NO_PROGRESS "1"
 
 # Use a copy of the fixture so the demo can convert it without touching the checkout.
 Hide
-Type "repo=$PWD; work=$(mktemp -d \"${TMPDIR:-/tmp}/plexos2duckdb-capture.XXXXXX\") && cp tests/data/plexos-solution-files/Model_Base_LT_Solution.zip \"$work/\" && cd \"$work\" && PATH=\"$repo/target/debug:$PATH\" PYTHONPATH=\"$repo/python\" IPYTHONDIR=\"$work/ipython\" uv run --no-project --with duckdb==2.0.1 --with rich --with ipython==9.19.1 ipython --no-banner --TerminalInteractiveShell.term_title_format=IPython"
+Type "repo=$PWD; work=$(mktemp -d \"${TMPDIR:-/tmp}/plexos2duckdb-capture.XXXXXX\") && cp tests/data/plexos-solution-files/Model_Base_LT_Solution.zip \"$work/\" && cd \"$work\" && PATH=\"$repo/target/debug:$PATH\" PYTHONPATH=\"$repo/python\" IPYTHONDIR=\"$work/ipython\" uv run --no-project --with duckdb==2.0.1 --with rich --with ipython==9.19.1 ipython --no-banner --TerminalInteractiveShell.term_title=False"
 Enter
 Wait+Screen@20s /In \[1\]:/
 Ctrl+L
