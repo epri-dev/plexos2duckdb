@@ -2,6 +2,107 @@
 
 lockfile_version = 3
 
+[[tools."aqua:fish-shell/fish-shell"]]
+version = "4.9.3"
+backend = "aqua:fish-shell/fish-shell"
+specifiers = ["4.9.3"]
+unsupported_platforms = ["windows-x64"]
+
+[tools."aqua:fish-shell/fish-shell"."platforms.linux-arm64"]
+checksum = "sha256:57349f0111728c64b703a84e611aa97ff4d1fa8466385d64e67bd5bc3ffa49fc"
+checksum_source = "mise-versions"
+url = "https://github.com/fish-shell/fish-shell/releases/download/4.9.3/fish-4.9.3-linux-aarch64.tar.xz"
+url_api = "https://api.github.com/repos/fish-shell/fish-shell/releases/assets/551107872"
+
+[tools."aqua:fish-shell/fish-shell"."platforms.linux-arm64-musl"]
+checksum = "sha256:57349f0111728c64b703a84e611aa97ff4d1fa8466385d64e67bd5bc3ffa49fc"
+checksum_source = "mise-versions"
+url = "https://github.com/fish-shell/fish-shell/releases/download/4.9.3/fish-4.9.3-linux-aarch64.tar.xz"
+url_api = "https://api.github.com/repos/fish-shell/fish-shell/releases/assets/551107872"
+
+[tools."aqua:fish-shell/fish-shell"."platforms.linux-x64"]
+checksum = "sha256:8f643d10ad1abb0ef7072764c01ceb5cf61b2d373fda400cf60f0bad69b7e095"
+checksum_source = "mise-versions"
+url = "https://github.com/fish-shell/fish-shell/releases/download/4.9.3/fish-4.9.3-linux-x86_64.tar.xz"
+url_api = "https://api.github.com/repos/fish-shell/fish-shell/releases/assets/551107873"
+
+[tools."aqua:fish-shell/fish-shell"."platforms.linux-x64-musl"]
+checksum = "sha256:8f643d10ad1abb0ef7072764c01ceb5cf61b2d373fda400cf60f0bad69b7e095"
+checksum_source = "mise-versions"
+url = "https://github.com/fish-shell/fish-shell/releases/download/4.9.3/fish-4.9.3-linux-x86_64.tar.xz"
+url_api = "https://api.github.com/repos/fish-shell/fish-shell/releases/assets/551107873"
+
+[tools."aqua:fish-shell/fish-shell"."platforms.macos-arm64"]
+checksum = "sha256:fb489929e25e66b8c026a1da8935f68f828134e115a1706f360ed73149b843a9"
+checksum_source = "mise-versions"
+url = "https://github.com/fish-shell/fish-shell/releases/download/4.9.3/fish-4.9.3.pkg"
+url_api = "https://api.github.com/repos/fish-shell/fish-shell/releases/assets/551147059"
+
+[tools."aqua:fish-shell/fish-shell"."platforms.macos-x64"]
+checksum = "sha256:fb489929e25e66b8c026a1da8935f68f828134e115a1706f360ed73149b843a9"
+checksum_source = "mise-versions"
+url = "https://github.com/fish-shell/fish-shell/releases/download/4.9.3/fish-4.9.3.pkg"
+url_api = "https://api.github.com/repos/fish-shell/fish-shell/releases/assets/551147059"
+
+[tools."aqua:fish-shell/fish-shell"."platforms.macos-x64-baseline"]
+checksum = "sha256:fb489929e25e66b8c026a1da8935f68f828134e115a1706f360ed73149b843a9"
+checksum_source = "mise-versions"
+url = "https://github.com/fish-shell/fish-shell/releases/download/4.9.3/fish-4.9.3.pkg"
+url_api = "https://api.github.com/repos/fish-shell/fish-shell/releases/assets/551147059"
+
+[[tools."github:duckdb/duckdb"]]
+version = "2.0.1"
+backend = "github:duckdb/duckdb"
+specifiers = ["2.0.1"]
+
+[tools."github:duckdb/duckdb"."platforms.linux-arm64"]
+checksum = "sha256:84e37891fcc45c887e30220f51a4914995cd8174139e87f8efd311ac83c956a7"
+checksum_source = "mise-versions"
+url = "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-arm64.tar.gz"
+url_api = "https://api.github.com/repos/duckdb/duckdb/releases/assets/771954263"
+
+[tools."github:duckdb/duckdb"."platforms.linux-arm64-musl"]
+checksum = "sha256:70b9c629688ba8a76e15021b4b9e2ee5687e04d835d2d2f14367ea698bcca913"
+checksum_source = "mise-versions"
+url = "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-arm64-musl.tar.gz"
+url_api = "https://api.github.com/repos/duckdb/duckdb/releases/assets/771954181"
+
+[tools."github:duckdb/duckdb"."platforms.linux-x64"]
+checksum = "sha256:b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca"
+checksum_source = "mise-versions"
+url = "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz"
+url_api = "https://api.github.com/repos/duckdb/duckdb/releases/assets/771954061"
+
+[tools."github:duckdb/duckdb"."platforms.linux-x64-musl"]
+checksum = "sha256:a4b71ca703c143b1ee198a1d2d4c49778fc6660157098782acb94973a3ebcea1"
+checksum_source = "mise-versions"
+url = "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64-musl.tar.gz"
+url_api = "https://api.github.com/repos/duckdb/duckdb/releases/assets/771953960"
+
+[tools."github:duckdb/duckdb"."platforms.macos-arm64"]
+checksum = "sha256:7809dc1ea9215db53f76bdd539e38186c2310b6a3b5800581bf65876048556aa"
+checksum_source = "mise-versions"
+url = "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-osx-arm64.tar.gz"
+url_api = "https://api.github.com/repos/duckdb/duckdb/releases/assets/771954432"
+
+[tools."github:duckdb/duckdb"."platforms.macos-x64"]
+checksum = "sha256:f63131b6e1e69ded1a55e0b96f2f1d77658e4cf5b666346487c927820a4d53c5"
+checksum_source = "mise-versions"
+url = "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-osx-amd64.tar.gz"
+url_api = "https://api.github.com/repos/duckdb/duckdb/releases/assets/771954338"
+
+[tools."github:duckdb/duckdb"."platforms.macos-x64-baseline"]
+checksum = "sha256:f63131b6e1e69ded1a55e0b96f2f1d77658e4cf5b666346487c927820a4d53c5"
+checksum_source = "mise-versions"
+url = "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-osx-amd64.tar.gz"
+url_api = "https://api.github.com/repos/duckdb/duckdb/releases/assets/771954338"
+
+[tools."github:duckdb/duckdb"."platforms.windows-x64"]
+checksum = "sha256:9df372514a06e9edbdca294cc43fdfbfc4e80799c8292d0964239cfcbb8718cf"
+checksum_source = "mise-versions"
+url = "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-windows-amd64.zip"
+url_api = "https://api.github.com/repos/duckdb/duckdb/releases/assets/771954698"
+
 [[tools."github:jgm/pandoc"]]
 version = "3.12.1"
 backend = "github:jgm/pandoc"

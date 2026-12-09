@@ -1,5 +1,5 @@
 # Build the current CLI and render this tape from the repository root:
-#   mise run plexos2duckdb:quickstart-image
+#   mise run plexos2duckdb:quickstart-assets
 
 # Give the terminal content room at the edges without adding a window frame.
 Set Preset Bare
