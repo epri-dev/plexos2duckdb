@@ -874,7 +874,8 @@ pub struct SolutionDataset {
     run_stats: Option<String>,
     plexos_param_xml: Option<String>,
     // calculated fields
-    timestamp_block: std::collections::HashMap<String, Vec<(chrono::DateTime<chrono::Utc>, i64)>>,
+    // (block_id, datetime) rows per "{phase}__{period}" block, ordered so DDL order is stable
+    timestamp_block: std::collections::BTreeMap<String, Vec<(i64, chrono::DateTime<chrono::Utc>)>>,
     data_tables: Vec<DataTable>,
     table_units_mapping: std::collections::HashMap<String, (String, i64)>,
 }
@@ -2047,30 +2048,43 @@ impl SolutionDataset {
     }
 
     fn update_timestamp_block(&mut self) -> Result<()> {
-        let extractors: Vec<(&str, fn(&Self, i64) -> Result<PeriodType>)> = vec![
-            ("Interval", Self::interval),
-            ("Day", Self::day),
-            ("Week", Self::week),
-            ("Month", Self::month),
-            ("Year", Self::year),
-            ("Hour", Self::hour),
-            ("Quarter", Self::quarter),
-        ];
-        for (phase, interval_periods) in &self.phase {
-            for (&interval_id, &period_id) in interval_periods {
-                for (period_name, extractor) in &extractors {
-                    if let Ok(period) = extractor(self, interval_id) {
-                        let datetime = period.datetime();
-                        let key = format!("{}__{}", phase.name(), period_name);
-                        self.timestamp_block
-                            .entry(key)
-                            .or_default()
-                            .push((datetime, period_id));
-                    }
+        // Non-interval data is indexed by its own period ID (day_id, month_id, ...) in every
+        // phase, so these blocks must not depend on which intervals a phase covers.
+        let mut period_rows =
+            std::collections::BTreeMap::<String, Vec<(i64, chrono::DateTime<chrono::Utc>)>>::new();
+        for records in self.period.values() {
+            for (&period_id, period) in records {
+                if !matches!(period, PeriodType::Interval(_)) {
+                    period_rows
+                        .entry(period.name())
+                        .or_default()
+                        .push((period_id, period.datetime()));
                 }
             }
         }
 
+        let intervals = self
+            .period
+            .get("interval")
+            .expect("interval records initialized");
+        let mut timestamp_block = std::collections::BTreeMap::new();
+        for (phase, interval_periods) in &self.phase {
+            // Interval data is indexed by phase period, and one period can span many intervals.
+            let interval_rows = interval_periods
+                .iter()
+                .filter_map(|(interval_id, &period_id)| {
+                    let interval = intervals.get(interval_id)?;
+                    Some((period_id, interval.datetime()))
+                })
+                .collect::<Vec<_>>();
+            if !interval_rows.is_empty() {
+                timestamp_block.insert(format!("{}__Interval", phase.name()), interval_rows);
+            }
+            for (period_name, rows) in &period_rows {
+                timestamp_block.insert(format!("{}__{period_name}", phase.name()), rows.clone());
+            }
+        }
+        self.timestamp_block = timestamp_block;
         Ok(())
     }
 
@@ -4534,19 +4548,19 @@ impl SolutionDataset {
         con: &mut duckdb::Connection,
         _progress: &mut Option<&mut dyn FnMut(DuckdbProgress)>,
     ) -> Result<()> {
-        for (name, values) in self.timestamp_block.iter() {
+        for (name, rows) in self.timestamp_block.iter() {
             con.execute_batch(&format!(
                 "
                   CREATE TABLE raw.timestamp_block_{name} (
-                    interval_id BIGINT,
+                    block_id BIGINT,
                     datetime TIMESTAMP,
                   );
                 ",
             ))?;
 
             let mut appender = con.appender_to_db(&format!("timestamp_block_{name}"), "raw")?;
-            for (value, interval_id) in values.iter() {
-                appender.append_row(duckdb::params![interval_id, value])?;
+            for (block_id, datetime) in rows {
+                appender.append_row(duckdb::params![block_id, datetime])?;
             }
             appender.flush()?;
         }
@@ -4693,34 +4707,22 @@ impl SolutionDataset {
     fn create_processed_views(&self, con: &mut duckdb::Connection) -> Result<()> {
         con.execute_batch("CREATE SCHEMA IF NOT EXISTS processed;")?;
 
-        for (name, _) in self.timestamp_block.iter() {
-            if name.contains("Interval") {
-                con.execute_batch(&format!(
-                    "
-                    CREATE VIEW processed.timestamp_block_{name} AS
-                      SELECT
-                          interval_id AS block_id,
-                          MIN(datetime) AS datetime,
-                          COUNT(*) AS interval_length
-                      FROM
-                          raw.timestamp_block_{name}
-                      GROUP BY
-                          interval_id;
-                    ",
-                ))?;
-            } else {
-                con.execute_batch(&format!(
-                    "
-                    CREATE VIEW processed.timestamp_block_{name} AS
-                      SELECT
-                          ROW_NUMBER() OVER () AS block_id,
-                          datetime,
-                          1 AS interval_length,
-                      FROM
-                          raw.timestamp_block_{name};
-                    ",
-                ))?;
-            }
+        // Interval blocks have one row per interval, grouped by phase period; other blocks
+        // already have one row per period, so one aggregation serves both.
+        for name in self.timestamp_block.keys() {
+            con.execute_batch(&format!(
+                "
+                CREATE VIEW processed.timestamp_block_{name} AS
+                  SELECT
+                      block_id,
+                      MIN(datetime) AS datetime,
+                      COUNT(*) AS interval_length
+                  FROM
+                      raw.timestamp_block_{name}
+                  GROUP BY
+                      block_id;
+                ",
+            ))?;
         }
 
         con.execute_batch(
@@ -4916,69 +4918,6 @@ impl SolutionDataset {
             parent_object.name,
             child_object.name
         ))
-    }
-
-    fn interval(&self, interval_id: i64) -> Result<PeriodType> {
-        self.period
-            .get("interval")
-            .ok_or_else(|| eyre!("Interval not found"))?
-            .get(&interval_id)
-            .cloned()
-            .ok_or_else(|| eyre!("Interval not found for {interval_id}"))
-    }
-
-    fn day(&self, day_id: i64) -> Result<PeriodType> {
-        self.period
-            .get("day")
-            .ok_or_else(|| eyre!("Day not found"))?
-            .get(&day_id)
-            .cloned()
-            .ok_or_else(|| eyre!("Day not found for {day_id}"))
-    }
-
-    fn week(&self, week_id: i64) -> Result<PeriodType> {
-        self.period
-            .get("week")
-            .ok_or_else(|| eyre!("Week not found"))?
-            .get(&week_id)
-            .cloned()
-            .ok_or_else(|| eyre!("Week not found for {week_id}"))
-    }
-
-    fn month(&self, month_id: i64) -> Result<PeriodType> {
-        self.period
-            .get("month")
-            .ok_or_else(|| eyre!("Month not found"))?
-            .get(&month_id)
-            .cloned()
-            .ok_or_else(|| eyre!("Month not found for {month_id}"))
-    }
-
-    fn year(&self, fiscal_year_id: i64) -> Result<PeriodType> {
-        self.period
-            .get("year")
-            .ok_or_else(|| eyre!("Year not found"))?
-            .get(&fiscal_year_id)
-            .cloned()
-            .ok_or_else(|| eyre!("Year not found for {fiscal_year_id}"))
-    }
-
-    fn hour(&self, day_id: i64) -> Result<PeriodType> {
-        self.period
-            .get("hour")
-            .ok_or_else(|| eyre!("Hour not found"))?
-            .get(&day_id)
-            .cloned()
-            .ok_or_else(|| eyre!("Hour not found for {day_id}"))
-    }
-
-    fn quarter(&self, quarter_id: i64) -> Result<PeriodType> {
-        self.period
-            .get("quarter")
-            .ok_or_else(|| eyre!("Quarter not found"))?
-            .get(&quarter_id)
-            .cloned()
-            .ok_or_else(|| eyre!("Quarter not found for {quarter_id}"))
     }
 
     fn period_name(&self, period_id: i64) -> &str {
@@ -5206,10 +5145,10 @@ mod tests {
 
         let base_time = chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z")?
             .with_timezone(&chrono::Utc);
-        let mut timestamp_block = std::collections::HashMap::new();
+        let mut timestamp_block = std::collections::BTreeMap::new();
         let mut timestamps = Vec::new();
         for block_id in 1_i64..=40 {
-            timestamps.push((base_time + chrono::Duration::hours(block_id - 1), block_id));
+            timestamps.push((block_id, base_time + chrono::Duration::hours(block_id - 1)));
         }
         timestamp_block.insert("ST__Interval".to_string(), timestamps);
 

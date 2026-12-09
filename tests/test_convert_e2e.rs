@@ -895,3 +895,73 @@ fn base_solution_preserves_observed_table_shapes() {
         "Unserved_Energy",
     );
 }
+
+#[test]
+fn mid_year_horizon_reports_timestamps_for_every_period() {
+    // Interval IDs start at 2185 here, past every day, month, and year ID.
+    let fixture_name = "Model Q2 Week1 DA Solution.zip";
+    let fixture_dir = fixture_dir();
+    let temp_dir = temp_dir();
+    let source_path = fixture_dir.join(fixture_name);
+    let output_path = generated_output_path(&temp_dir, fixture_name);
+
+    run_convert(&source_path, &output_path);
+    let con = open_connection(&output_path);
+
+    let report_tables = con
+        .prepare("SELECT table_name FROM processed.result_tables ORDER BY table_name")
+        .expect("prepare result table query")
+        .query_map([], |row| row.get::<_, String>(0))
+        .expect("run result table query")
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .expect("collect result table names");
+    let tables_without_timestamps = report_tables
+        .iter()
+        .filter(|table| {
+            let missing: i64 = con
+                .query_row(
+                    &format!(
+                        "SELECT COUNT(*) FROM \"report\".\"{}\" WHERE timestamp IS NULL",
+                        table.replace('"', "\"\"")
+                    ),
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("count report rows without timestamps");
+            missing > 0
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        tables_without_timestamps.is_empty(),
+        "report views with NULL timestamps: {tables_without_timestamps:?}"
+    );
+
+    // Day and month values are zero-padded from January, so the nonzero values show where each
+    // period type places the simulated week.
+    for (table, first_date, last_date) in [
+        (
+            "ST__Interval__System__Fuels__Cost",
+            "2024-04-01",
+            "2024-04-07",
+        ),
+        ("ST__Day__System__Fuels__Cost", "2024-04-01", "2024-04-07"),
+        ("ST__Month__System__Fuels__Cost", "2024-04-01", "2024-04-01"),
+    ] {
+        let dates: (String, String) = con
+            .query_row(
+                &format!(
+                    "SELECT MIN(timestamp)::DATE::VARCHAR, MAX(timestamp)::DATE::VARCHAR
+                     FROM \"report\".\"{table}\"
+                     WHERE value <> 0"
+                ),
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read dates of nonzero report values");
+        assert_eq!(
+            dates,
+            (first_date.to_string(), last_date.to_string()),
+            "unexpected dates for nonzero values in report.{table}"
+        );
+    }
+}
