@@ -56,6 +56,22 @@ description = "Start an IPython REPL with the package installed editable"
 interactive = true
 run = "uv run --with ipython --with-editable . ipython"
 
+[tasks."plexos2duckdb:quickstart-image"]
+description = "Render the Python quickstart screenshot"
+depends = ["plexos2duckdb:download-test-data"]
+dir = "{{ config_root }}"
+tools."github:joshka/betamax" = { version = "0.3.1", version_prefix = "betamax-v" }
+run = '''
+set -eu
+cargo build --locked --bin plexos2duckdb
+# Keep the PNG and any failure captures outside the checkout.
+temp_dir=${TMPDIR:-/tmp}
+output_dir=$(mktemp -d "${temp_dir%/}/plexos2duckdb-quickstart.XXXXXX")
+betamax run docs/python-quickstart.tape \
+  --output "$output_dir/plexos2duckdb-python-quickstart.png" \
+  --failure-dir "$output_dir/failures"
+'''
+
 [tasks."plexos2duckdb:release-sync-fork"]
 description = "Step 1 of 4 (manual release): sync the configured fork branch from upstream"
 shell = "bash -c"

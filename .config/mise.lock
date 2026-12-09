@@ -55,6 +55,57 @@ url = "https://github.com/jgm/pandoc/releases/download/3.12.1/pandoc-3.12.1-wind
 url_api = "https://api.github.com/repos/jgm/pandoc/releases/assets/620377641"
 provenance = "github-attestations"
 
+[[tools."github:joshka/betamax"]]
+version = "0.3.1"
+backend = "github:joshka/betamax"
+specifiers = ["0.3.1"]
+unsupported_platforms = ["windows-x64"]
+
+[tools."github:joshka/betamax".options]
+version_prefix = "betamax-v"
+
+[tools."github:joshka/betamax"."platforms.linux-arm64"]
+checksum = "sha256:fa0c1a324ebeb837c752620c15276c838295922f4eaa60475a566c8d56a4fec3"
+url = "https://github.com/joshka/betamax/releases/download/betamax-v0.3.1/betamax-0.3.1-aarch64-unknown-linux-gnu.tgz"
+url_api = "https://api.github.com/repos/joshka/betamax/releases/assets/738507533"
+provenance = "github-attestations"
+
+[tools."github:joshka/betamax"."platforms.linux-arm64-musl"]
+checksum = "sha256:fa0c1a324ebeb837c752620c15276c838295922f4eaa60475a566c8d56a4fec3"
+url = "https://github.com/joshka/betamax/releases/download/betamax-v0.3.1/betamax-0.3.1-aarch64-unknown-linux-gnu.tgz"
+url_api = "https://api.github.com/repos/joshka/betamax/releases/assets/738507533"
+provenance = "github-attestations"
+
+[tools."github:joshka/betamax"."platforms.linux-x64"]
+checksum = "sha256:3e8cd7639242b69c2a9c35273072a94a06039b8319fc34fc0649689a741da6b1"
+url = "https://github.com/joshka/betamax/releases/download/betamax-v0.3.1/betamax-0.3.1-x86_64-unknown-linux-gnu.tgz"
+url_api = "https://api.github.com/repos/joshka/betamax/releases/assets/738519585"
+provenance = "github-attestations"
+
+[tools."github:joshka/betamax"."platforms.linux-x64-musl"]
+checksum = "sha256:3e8cd7639242b69c2a9c35273072a94a06039b8319fc34fc0649689a741da6b1"
+url = "https://github.com/joshka/betamax/releases/download/betamax-v0.3.1/betamax-0.3.1-x86_64-unknown-linux-gnu.tgz"
+url_api = "https://api.github.com/repos/joshka/betamax/releases/assets/738519585"
+provenance = "github-attestations"
+
+[tools."github:joshka/betamax"."platforms.macos-arm64"]
+checksum = "sha256:b03abe380a660abb7c13c4d678b9d42b7e2d99219a8a9b93358fd95627495c8c"
+url = "https://github.com/joshka/betamax/releases/download/betamax-v0.3.1/betamax-0.3.1-aarch64-apple-darwin.tgz"
+url_api = "https://api.github.com/repos/joshka/betamax/releases/assets/738507032"
+provenance = "github-attestations"
+
+[tools."github:joshka/betamax"."platforms.macos-x64"]
+checksum = "sha256:9130afcb35a604db0885c8193307dff271b4c7d7987382dd633e0c0244dcbda6"
+url = "https://github.com/joshka/betamax/releases/download/betamax-v0.3.1/betamax-0.3.1-x86_64-apple-darwin.tgz"
+url_api = "https://api.github.com/repos/joshka/betamax/releases/assets/738509152"
+provenance = "github-attestations"
+
+[tools."github:joshka/betamax"."platforms.macos-x64-baseline"]
+checksum = "sha256:9130afcb35a604db0885c8193307dff271b4c7d7987382dd633e0c0244dcbda6"
+url = "https://github.com/joshka/betamax/releases/download/betamax-v0.3.1/betamax-0.3.1-x86_64-apple-darwin.tgz"
+url_api = "https://api.github.com/repos/joshka/betamax/releases/assets/738509152"
+provenance = "github-attestations"
+
 [[tools.rust]]
 version = "1.99.1"
 backend = "core:rust"

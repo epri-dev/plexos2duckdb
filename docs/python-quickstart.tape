@@ -1,12 +1,11 @@
-# Run from the repository root with the current CLI and test fixture:
-#   mise run plexos2duckdb:download-test-data
-#   cargo build --locked --bin plexos2duckdb
-#   betamax run docs/python-quickstart.tape --output /tmp/plexos2duckdb-python-quickstart.png
+# Build the current CLI and render this tape from the repository root:
+#   mise run plexos2duckdb:quickstart-image
 
 Set Shell "bash"
 Set Columns 86
 Set Rows 22
-Set FontSize 20
+# Render more pixels per character without widening the text layout.
+Set FontSize 48
 Set Theme "Catppuccin Mocha"
 Set TypingSpeed 8ms
 Env PS1 "> "
