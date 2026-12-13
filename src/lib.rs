@@ -73,7 +73,10 @@ mod xml {
     use std::io::BufRead;
 
     use color_eyre::{Result, eyre::eyre};
-    use quick_xml::{Reader, events::Event};
+    use quick_xml::{
+        Reader,
+        events::{BytesStart, Event},
+    };
 
     struct CapturedReader<R> {
         source: R,
@@ -141,13 +144,17 @@ mod xml {
         }
     }
 
+    fn is_solution_root(start: &BytesStart<'_>) -> bool {
+        start.local_name().as_ref() == "SolutionDataset"
+    }
+
     pub(crate) fn has_solution_root(source: impl BufRead) -> Result<bool> {
         let mut reader = Reader::from_reader(source);
         let mut buffer = Vec::new();
         loop {
             match reader.read_event_into(&mut buffer)? {
                 Event::Start(start) | Event::Empty(start) => {
-                    return Ok(start.local_name().as_ref() == "SolutionDataset");
+                    return Ok(is_solution_root(&start));
                 },
                 Event::Eof => return Ok(false),
                 _ => {},
@@ -199,24 +206,26 @@ mod xml {
             let event = reader.read_event_into(&mut buffer)?;
             let mut opening_root = false;
             match &event {
-                Event::Start(start) => {
-                    if depth == 0 {
-                        if root_seen {
-                            return Err(eyre!("XML contains more than one root element"));
-                        }
-                        root_seen = true;
-                        opening_root = true;
-                        root_end = Some(format!("</{}>", start.name().as_ref()).into_bytes());
-                    }
-                    depth += 1;
-                },
-                Event::Empty(_) if depth == 0 => {
+                Event::Start(start) | Event::Empty(start) if depth == 0 => {
                     if root_seen {
                         return Err(eyre!("XML contains more than one root element"));
                     }
+                    if !is_solution_root(start) {
+                        return Err(eyre!(
+                            "Expected a SolutionDataset root, found <{}>",
+                            start.name().as_ref()
+                        ));
+                    }
                     root_seen = true;
-                    root_closed = true;
+                    if matches!(event, Event::Empty(_)) {
+                        root_closed = true;
+                    } else {
+                        depth = 1;
+                        opening_root = true;
+                        root_end = Some(format!("</{}>", start.name().as_ref()).into_bytes());
+                    }
                 },
+                Event::Start(_) => depth += 1,
                 Event::End(_) => {
                     depth = depth
                         .checked_sub(1)
@@ -1328,26 +1337,23 @@ impl SolutionDataset {
         let mut archive = zip::ZipArchive::new(archive_file.try_clone()?)?;
 
         Self::report_progress(report, "Selecting XML inside ZIP archive");
-        let mut preferred_xml_index = None;
-        let mut model_name_xml_index = None;
-        let mut first_xml_index = None;
-        let mut xml_indices = Vec::new();
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        enum XmlMatch {
+            ZipStem,
+            ModelName,
+            Other,
+        }
+        let mut xml_candidates = Vec::new();
         let mut plexos_param_index = None;
 
-        let model_name = if !model_name.is_empty() {
-            Some(model_name.to_lowercase())
+        let model_name = if model_name.is_empty() {
+            zip_stem
+                .trim_start_matches("Model ")
+                .trim_end_matches(" Solution")
         } else {
-            let file_name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default();
-            Some(
-                file_name
-                    .trim_start_matches("Model ")
-                    .trim_end_matches(" Solution.zip")
-                    .to_lowercase(),
-            )
-        };
+            model_name
+        }
+        .to_lowercase();
 
         for i in 0..archive.len() {
             let file = archive.by_index(i)?;
@@ -1362,63 +1368,40 @@ impl SolutionDataset {
                 continue;
             }
             if file_name_lower.ends_with(".xml") {
-                xml_indices.push(i);
-                if let Some(stem) = std::path::Path::new(&file_name)
+                let stem = std::path::Path::new(&file_name)
                     .file_stem()
-                    .map(|s| s.to_string_lossy())
-                {
-                    if stem == zip_stem && preferred_xml_index.is_none() {
-                        preferred_xml_index = Some(i);
-                    }
-                    if model_name
-                        .as_ref()
-                        .map_or(false, |mn| stem.to_lowercase().contains(mn.as_str()))
-                    {
-                        if model_name_xml_index.is_none() {
-                            model_name_xml_index = Some(i);
-                        }
-                    }
-                }
-                if first_xml_index.is_none() {
-                    first_xml_index = Some(i);
-                }
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                let priority = if stem == zip_stem {
+                    XmlMatch::ZipStem
+                } else if !model_name.is_empty() && stem.to_lowercase().contains(&model_name) {
+                    XmlMatch::ModelName
+                } else {
+                    XmlMatch::Other
+                };
+                xml_candidates.push((priority, i));
             }
         }
 
+        // Probe only through the root, in filename priority then archive order.
+        xml_candidates.sort_unstable();
         let mut solution_xml_index = None;
-        if preferred_xml_index.is_none() && model_name_xml_index.is_none() {
-            for idx in xml_indices {
-                if xml::has_solution_root(std::io::BufReader::new(archive.by_index(idx)?))? {
-                    solution_xml_index = Some(idx);
-                    break;
+        for (priority, index) in xml_candidates {
+            let mut file = archive.by_index(index)?;
+            if xml::has_solution_root(std::io::BufReader::new(&mut file))? {
+                if priority != XmlMatch::ZipStem {
+                    eprintln!(
+                        "Warning: Expected solution XML named '{zip_stem}.xml', using '{}' instead.",
+                        file.name()?
+                    );
                 }
+                solution_xml_index = Some(index);
+                break;
             }
         }
-
-        let xml_index_to_use = if let Some(idx) = preferred_xml_index {
-            idx
-        } else if let Some(idx) = model_name_xml_index {
-            eprintln!(
-                "Warning: Expected XML file named '{}.xml', using XML file containing model name instead.",
-                zip_stem
-            );
-            idx
-        } else if let Some(idx) = solution_xml_index {
-            eprintln!(
-                "Warning: Expected XML file named '{}.xml', using XML with a SolutionDataset root instead.",
-                zip_stem
-            );
-            idx
-        } else if let Some(idx) = first_xml_index {
-            eprintln!(
-                "Warning: Expected XML file named '{}.xml', using first XML file '{}' instead.",
-                zip_stem,
-                archive.by_index(idx)?.name()?
-            );
-            idx
-        } else {
-            return Err(eyre!("No XML file found in the zip archive"));
-        };
+        let xml_index_to_use = solution_xml_index.ok_or_else(|| {
+            eyre!("No XML file with a SolutionDataset root found in the ZIP archive")
+        })?;
 
         Self::report_progress(report, "Indexing BIN files");
         let mut period_data = indexmap::IndexMap::new();
@@ -5452,7 +5435,7 @@ mod tests {
             .compression_method(zip::CompressionMethod::Stored);
 
         zip_writer.start_file("Model Café Solution.xml", options)?;
-        zip_writer.write_all(b"<root />")?;
+        zip_writer.write_all(b"<SolutionDataset />")?;
         zip_writer.start_file("t_data_0.BIN", options)?;
         let expected = 12.5_f64.to_le_bytes();
         zip_writer.write_all(&expected)?;
@@ -5465,7 +5448,7 @@ mod tests {
             .archive
             .by_index(source.index)?
             .read_to_string(&mut xml_content)?;
-        assert_eq!(xml_content, "<root />");
+        assert_eq!(xml_content, "<SolutionDataset />");
         let data = period_data
             .get(&0)
             .ok_or_else(|| eyre!("expected period data for digit 0"))?;
@@ -5486,7 +5469,7 @@ mod tests {
             .compression_method(zip::CompressionMethod::Deflated);
 
         zip_writer.start_file("Model Base Solution.xml", options)?;
-        zip_writer.write_all(b"<root />")?;
+        zip_writer.write_all(b"<SolutionDataset />")?;
 
         zip_writer.start_file("t_data_0.BIN", options)?;
         let expected = [1.25_f64, 2.5_f64];
@@ -5520,7 +5503,7 @@ mod tests {
             .compression_method(zip::CompressionMethod::Deflated);
 
         zip_writer.start_file("Model Base Solution.xml", options)?;
-        zip_writer.write_all(b"<root />")?;
+        zip_writer.write_all(b"<SolutionDataset />")?;
 
         zip_writer.start_file("t_data_0.BIN", options)?;
         for value in [1.25_f64, 2.5_f64] {
@@ -5591,7 +5574,7 @@ mod tests {
             .compression_method(zip::CompressionMethod::Stored);
 
         zip_writer.start_file("Model Base Solution.xml", options)?;
-        zip_writer.write_all(b"<root />")?;
+        zip_writer.write_all(b"<SolutionDataset />")?;
 
         zip_writer.start_file("t_data_0.BIN", options)?;
         let mut state = 0x1234_5678_9abc_def0u64;

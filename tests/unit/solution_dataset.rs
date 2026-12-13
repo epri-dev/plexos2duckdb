@@ -356,19 +356,98 @@ fn model_name_prefers_override_and_falls_back_for_ambiguous_sources() -> Result<
 }
 
 #[test]
+fn solution_xml_requires_the_document_root_for_strings_and_files() -> Result<()> {
+    let error = SolutionDataset::default()
+        .with_xml_string("<Other><SolutionDataset/></Other>")
+        .expect_err("a nested SolutionDataset is not the document root");
+    assert!(error.to_string().contains("SolutionDataset"));
+
+    let temp_dir = tempfile::tempdir()?;
+    let path = temp_dir.path().join("solution.xml");
+    std::fs::write(&path, "<UndocumentedParam/>")?;
+    let error = SolutionDataset::default()
+        .with_xml_file(&path)
+        .expect_err("an unrelated empty root must fail");
+    assert!(error.to_string().contains("SolutionDataset"));
+    std::fs::write(&path, "\u{feff}<s:SolutionDataset xmlns:s='urn:solution'/>")?;
+    SolutionDataset::default().with_xml_file(&path)?;
+    Ok(())
+}
+
+fn write_xml_zip(path: &std::path::Path, entries: &[(&str, &str)]) -> Result<()> {
+    let mut writer = zip::ZipWriter::new(std::fs::File::create(path)?);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for &(name, xml) in entries {
+        writer.start_file(name, options)?;
+        writer.write_all(xml.as_bytes())?;
+    }
+    writer.finish()?;
+    Ok(())
+}
+
+#[test]
+fn solution_xml_zip_rejects_unrelated_xml_even_when_names_match() -> Result<()> {
+    let temp_dir = tempfile::tempdir()?;
+    for name in ["renamed.xml", "unrelated.xml"] {
+        let path = temp_dir.path().join("renamed.zip");
+        write_xml_zip(&path, &[(name, "<Other/>")])?;
+        let error = SolutionDataset::default()
+            .with_zip_file(&path)
+            .expect_err("ZIP has no solution XML");
+        assert!(error.to_string().contains("SolutionDataset"));
+    }
+    Ok(())
+}
+
+#[test]
+fn solution_xml_zip_ranks_only_valid_roots_by_name_then_archive_order() -> Result<()> {
+    let temp_dir = tempfile::tempdir()?;
+    let path = temp_dir.path().join("Model Base Solution.zip");
+    let actual = "\u{feff}<?xml version='1.0'?><!-- solution --><s:SolutionDataset xmlns:s='urn:solution'><t_model><model_id>1</model_id><name>actual</name></t_model></s:SolutionDataset>";
+    write_xml_zip(
+        &path,
+        &[
+            ("fallback.xml", "<SolutionDataset/>"),
+            ("Model Base Solution.xml", "<Other/>"),
+            ("Base metadata.xml", "<Other><SolutionDataset/></Other>"),
+            ("nested/BASE results.XML", actual),
+            ("Base later.xml", "<SolutionDataset/>"),
+        ],
+    )?;
+    let dataset = SolutionDataset::default().with_zip_file(&path)?;
+    assert_eq!(dataset.model[&1].name, "actual");
+
+    write_xml_zip(
+        &path,
+        &[
+            ("Base results.xml", "<SolutionDataset/>"),
+            ("Model Base Solution.xml", actual),
+        ],
+    )?;
+    let dataset = SolutionDataset::default().with_zip_file(&path)?;
+    assert_eq!(dataset.model[&1].name, "actual");
+    Ok(())
+}
+
+#[test]
 fn renamed_zip_selects_solution_xml_instead_of_parameters() -> Result<()> {
     let temp_dir = tempfile::TempDir::new()?;
     let zip_path = temp_dir.path().join("renamed.zip");
-    let mut writer = zip::ZipWriter::new(std::fs::File::create(&zip_path)?);
-    let options = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
-    writer.start_file("PLEXOS_Param.xml", options)?;
-    writer.write_all(b"<UndocumentedParam><Attributes/></UndocumentedParam>")?;
-    writer.start_file("Model actual Solution.xml", options)?;
-    writer.write_all(
-        b"<SolutionDataset xmlns=\"urn:solution\"><t_model><model_id>1</model_id><name>actual</name></t_model></SolutionDataset>",
+    write_xml_zip(
+        &zip_path,
+        &[
+            (
+                "PLEXOS_Param.xml",
+                "<UndocumentedParam><Attributes/></UndocumentedParam>",
+            ),
+            ("renamed.xml", "<Other/>"),
+            (
+                "Model actual Solution.xml",
+                "<SolutionDataset xmlns=\"urn:solution\"><t_model><model_id>1</model_id><name>actual</name></t_model></SolutionDataset>",
+            ),
+        ],
     )?;
-    writer.finish()?;
 
     let dataset = SolutionDataset::default().with_zip_file(&zip_path)?;
     assert_eq!(dataset.model.len(), 1);
