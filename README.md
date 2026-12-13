@@ -121,7 +121,10 @@ command can read the XML without those files.
 The output must be a different file from the input ZIP, XML, or any BIN and metadata files
 used by the conversion. This also applies to hard links and symbolic links.
 
-Use `--force` to replace an existing output database.
+Use `--force` to replace a closed output database. Conversion refuses to replace a database
+in use or publish alongside a DuckDB write-ahead log (`.wal`). If a log remains after a crash,
+open and close the original database with DuckDB to let it recover before retrying. Keep the
+log with its original database.
 
 ```shell
 plexos2duckdb convert --input "Model-DayAhead-Solution.zip" --output "Model-DayAhead-Solution.duckdb" --force

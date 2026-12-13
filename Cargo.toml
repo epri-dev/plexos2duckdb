@@ -37,6 +37,9 @@ ahash = "0.8.12"
 [target.'cfg(windows)'.dependencies]
 same-file = "1.0.6"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Keep useful dependency backtraces without full debug info in third-party crates.
 [profile.dev.package."*"]
 debug = "line-tables-only"

@@ -1553,6 +1553,7 @@ dependencies = [
  "indicatif",
  "itertools",
  "lazy_static",
+ "libc",
  "owo-colors",
  "parquet",
  "pretty_assertions",
