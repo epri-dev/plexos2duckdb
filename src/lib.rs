@@ -913,7 +913,7 @@ impl PeriodData {
 #[derive(Debug, Default)]
 pub struct SolutionDataset {
     file: std::path::PathBuf,
-    model_name: String,
+    model_name_override: String,
     attribute_data: Vec<AttributeData>,
     attribute: indexmap::IndexMap<i64, Attribute>,
     band: indexmap::IndexMap<i64, Band>,
@@ -1222,12 +1222,40 @@ impl SolutionDataset {
             .collect()
     }
 
+    /// Override the model name used for metadata and, if set before loading, ZIP entry selection.
     pub fn with_model_name(mut self, model_name: String) -> Self {
-        if model_name.is_empty() {
-            return self;
+        if !model_name.is_empty() {
+            self.model_name_override = model_name;
         }
-        self.model_name = model_name;
         self
+    }
+
+    /// Use the explicit override or the sole distinct nonblank `t_model` name.
+    /// For missing or ambiguous names, fall back to the source stem, if available.
+    pub fn model_name(&self) -> &str {
+        if !self.model_name_override.is_empty() {
+            return &self.model_name_override;
+        }
+        let mut names = self
+            .model
+            .values()
+            .map(|model| model.name.as_str())
+            .filter(|name| !name.trim().is_empty());
+        if let Some(name) = names.next() {
+            if names.all(|other| other == name) {
+                return name;
+            }
+        }
+
+        let stem = self
+            .file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        stem.strip_prefix("Model ")
+            .and_then(|s| s.strip_suffix(" Solution"))
+            .or_else(|| stem.strip_prefix("Model_")?.strip_suffix("_Solution"))
+            .unwrap_or(stem)
     }
 
     pub fn with_period_data(mut self, period_data: indexmap::IndexMap<i64, std::fs::File>) -> Self {
@@ -1448,7 +1476,7 @@ impl SolutionDataset {
     ) -> Result<Self> {
         let path = path.as_ref();
         let (mut source, period_data) =
-            Self::read_zip_archive(path, &self.model_name, &mut report)?;
+            Self::read_zip_archive(path, &self.model_name_override, &mut report)?;
         let plexos_param_xml = if let Some(index) = source.plexos_param_index {
             Self::report_progress(&mut report, "Reading PLEXOS_Param.xml from ZIP archive");
             Some(
@@ -1486,9 +1514,10 @@ impl SolutionDataset {
         mut report: Option<&mut dyn FnMut(&str)>,
     ) -> Result<Self> {
         Self::report_progress(&mut report, "Reading XML file");
-        let file = std::fs::File::open(path)?;
+        let file = std::fs::File::open(&path)?;
         Self::report_progress(&mut report, "Parsing XML");
-        self.with_xml_reader_impl(std::io::BufReader::new(file), report)
+        self.with_file(path)
+            .with_xml_reader_impl(std::io::BufReader::new(file), report)
     }
 
     pub fn with_xml_string(self, xml: &str) -> Result<Self> {
@@ -4602,7 +4631,7 @@ impl SolutionDataset {
             chrono::Utc::now().to_string()
         ])?;
         appender.append_row(duckdb::params!["plexos_file", self.file.to_str()])?;
-        appender.append_row(duckdb::params!["model_name", self.model_name])?;
+        appender.append_row(duckdb::params!["model_name", self.model_name()])?;
 
         if let Some(log) = self.simulation_log.as_ref() {
             appender.append_row(duckdb::params!["simulation_log", log])?;
@@ -5048,6 +5077,7 @@ impl SolutionDataset {
     pub fn print_summary(&self) {
         println!("Summary of PLEXOS solution dataset:");
         println!("  file: {}", self.file.display());
+        println!("  model name: {}", self.model_name());
         for (name, count) in self.summary_counts() {
             println!("  {}: {count}", name.replace('_', " "));
         }
@@ -5298,7 +5328,7 @@ mod tests {
 
         let dataset = SolutionDataset {
             file: output_dir.path().join("source.xml"),
-            model_name: "file-period-data".to_string(),
+            model_name_override: "file-period-data".to_string(),
             key,
             key_index,
             period_data: period_data

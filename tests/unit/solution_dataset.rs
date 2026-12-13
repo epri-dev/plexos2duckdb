@@ -304,6 +304,26 @@ fn repeated_key_reads_each_period_and_report_rows_are_not_duplicated() -> Result
 }
 
 #[test]
+fn model_name_prefers_override_and_falls_back_for_ambiguous_sources() -> Result<()> {
+    let xml = "<SolutionDataset><t_model><model_id>1</model_id><name>Actual</name></t_model></SolutionDataset>";
+    let dataset = SolutionDataset::default()
+        .with_model_name("Override".into())
+        .with_xml_string(xml)?;
+    assert_eq!(dataset.model_name(), "Override");
+
+    let dataset = SolutionDataset::default().with_file("Model Fallback Solution.xml");
+    assert_eq!(dataset.model_name(), "Fallback");
+    let dataset = dataset.with_xml_string(
+        "<SolutionDataset>
+            <t_model><model_id>1</model_id><name>First</name></t_model>
+            <t_model><model_id>2</model_id><name>Second</name></t_model>
+        </SolutionDataset>",
+    )?;
+    assert_eq!(dataset.model_name(), "Fallback");
+    Ok(())
+}
+
+#[test]
 fn renamed_zip_selects_solution_xml_instead_of_parameters() -> Result<()> {
     let temp_dir = tempfile::TempDir::new()?;
     let zip_path = temp_dir.path().join("renamed.zip");

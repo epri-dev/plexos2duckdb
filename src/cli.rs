@@ -2,10 +2,7 @@ use std::time::{Duration, Instant};
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Generator, Shell, generate};
-use color_eyre::{
-    Result,
-    eyre::{ContextCompat, eyre},
-};
+use color_eyre::{Result, eyre::eyre};
 use console::Term;
 use ctrlc;
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
@@ -240,25 +237,11 @@ fn resolve_input_path(input: &std::path::Path) -> Result<std::path::PathBuf> {
     Ok(path)
 }
 
-fn input_model_name(input_path: &std::path::Path) -> Result<&str> {
-    let file_name = input_path
-        .file_name()
-        .context("File name must exist")?
-        .to_str()
-        .context("File name must be valid UTF-8")?;
-    Ok(file_name
-        .trim_start_matches("Model ")
-        .trim_end_matches(" Solution")
-        .trim_end_matches(" Solution.zip")
-        .trim_end_matches(" Solution.xml"))
-}
-
 fn read_solution(
     input_path: &std::path::Path,
-    model_name: &str,
     report: &mut dyn FnMut(&str),
 ) -> Result<plexos2duckdb::SolutionDataset> {
-    let dataset = plexos2duckdb::SolutionDataset::default().with_model_name(model_name.to_owned());
+    let dataset = plexos2duckdb::SolutionDataset::default();
     match input_path.extension().and_then(|ext| ext.to_str()) {
         Some(ext) if ext.eq_ignore_ascii_case("zip") => {
             dataset.with_zip_file_with_progress(input_path, report)
@@ -408,7 +391,6 @@ fn print_table<const N: usize>(headers: [&str; N], rows: &[[&str; N]]) {
 
 fn print_solution_summary(args: PrintSummaryArgs) -> Result<()> {
     let input_path = resolve_input_path(&args.input)?;
-    let model_name = input_model_name(&input_path)?;
     // Keep progress on stderr so stdout contains only the requested summary.
     let show_progress = args.format_diagnostics == OutputFormat::Text && !args.no_progress_bar;
     let spinner = show_progress.then(ProgressBar::new_spinner);
@@ -416,7 +398,7 @@ fn print_solution_summary(args: PrintSummaryArgs) -> Result<()> {
         spinner.set_style(ProgressStyle::with_template("{spinner:.green} {msg}")?);
         spinner.enable_steady_tick(Duration::from_millis(120));
     }
-    let dataset = read_solution(&input_path, model_name, &mut |message| {
+    let dataset = read_solution(&input_path, &mut |message| {
         if let Some(spinner) = &spinner {
             spinner.set_message(message.to_owned());
         }
@@ -429,11 +411,11 @@ fn print_solution_summary(args: PrintSummaryArgs) -> Result<()> {
     match args.format_diagnostics {
         OutputFormat::Json => print_json(&SolutionSummaryJsonOutput {
             input: input_path.display().to_string(),
-            model_name,
+            model_name: dataset.model_name(),
             counts: dataset.summary_counts().collect(),
         }),
         OutputFormat::Text => {
-            dataset.with_file(&input_path).print_summary();
+            dataset.print_summary();
             Ok(())
         },
     }
@@ -846,12 +828,12 @@ fn convert(args: ConvertArgs) -> Result<()> {
         }
     };
 
-    let model_name = input_model_name(&input_path)?;
-    let dataset = read_solution(&input_path, model_name, &mut report)?;
+    let dataset = read_solution(&input_path, &mut report)?;
 
     // Sidecar metadata belongs in the database, not in the parse-only summary.
+    let model_name = dataset.model_name();
     let log_path = input_dir.join(format!("Model ( {model_name} ) Log.txt"));
-    let dataset = if log_path.exists() {
+    let dataset = if !model_name.contains(['/', '\\']) && log_path.exists() {
         report("Reading simulation log");
         dataset.with_simulation_log(std::fs::read_to_string(&log_path)?)
     } else {

@@ -358,6 +358,40 @@ fn assert_report_view_shape(con: &Connection, view_name: &str, _metric_name: &st
 }
 
 #[test]
+fn renamed_solution_uses_source_model_name() -> color_eyre::Result<()> {
+    let dir = temp_dir();
+    let zip_path = dir.path().join("renamed.zip");
+    std::fs::copy(fixture_dir().join("Model_Base_LT_Solution.zip"), &zip_path)?;
+    std::fs::write(dir.path().join("Model ( Base_LT ) Log.txt"), "LT log")?;
+    let output_path = zip_path.with_extension("duckdb");
+    run_convert(&zip_path, &output_path);
+    let metadata = fetch_metadata(&open_connection(&output_path));
+    assert_eq!(metadata["model_name"], "Base_LT");
+    assert_eq!(metadata["simulation_log"], "LT log");
+
+    let xml_path = dir.path().join("renamed.xml");
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(&zip_path)?)?;
+    std::io::copy(
+        &mut archive.by_name("Model Base_LT Solution.xml")?,
+        &mut std::fs::File::create(&xml_path)?,
+    )?;
+    for input in [&zip_path, &xml_path] {
+        let output = Command::new(env!("CARGO_BIN_EXE_plexos2duckdb"))
+            .args(["print-summary", "--format-diagnostics", "json", "--input"])
+            .arg(input)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let summary: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(summary["model_name"], "Base_LT");
+    }
+    Ok(())
+}
+
+#[test]
 fn print_summary_parses_fixture_without_creating_database() {
     let fixture_dir = fixture_dir();
     let temp_dir = temp_dir();
