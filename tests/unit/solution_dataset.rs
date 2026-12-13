@@ -2,6 +2,38 @@ use super::*;
 use std::io::{Read as _, Write as _};
 
 #[test]
+fn extracted_xml_only_fills_missing_referenced_periods() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(
+        "tests/data/plexos-solution-files/Model_Base_Solution.zip",
+    )?)?;
+    let xml = temp.path().join("Model Base Solution.xml");
+    std::io::copy(
+        &mut archive.by_name("Model Base Solution.xml")?,
+        &mut std::fs::File::create(&xml)?,
+    )?;
+    std::fs::write(temp.path().join("unrelated.BIN"), [9])?;
+    std::fs::write(temp.path().join("t_data_4.BIN"), [4])?;
+    let summary = SolutionDataset::default().with_xml_file(&xml)?;
+    assert!(summary.period_data.is_empty());
+
+    std::fs::write(temp.path().join("t_data_0.BIN"), [0])?;
+    std::fs::write(temp.path().join("t_data_1.BIN"), [1])?;
+    let mut explicit = tempfile::tempfile()?;
+    explicit.write_all(&[7])?;
+    let dataset = SolutionDataset::default()
+        .with_period_data([(0, explicit)].into_iter().collect())
+        .with_xml_file(&xml)?;
+    assert_eq!(dataset.period_data.len(), 2);
+    for (id, expected) in [(0, 7), (1, 1)] {
+        let mut byte = [0];
+        dataset.period_data[&id].read_exact_at(0, &mut byte)?;
+        assert_eq!(byte, [expected]);
+    }
+    Ok(())
+}
+
+#[test]
 fn table_units_use_the_last_offset_and_validate_units() -> Result<()> {
     let mut dataset = SolutionDataset::default()
         .with_zip_file("tests/data/plexos-solution-files/Model_Base_LT_Solution.zip")?;

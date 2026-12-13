@@ -919,6 +919,39 @@ fn st_solution_preserves_observed_table_shapes() {
 }
 
 #[test]
+fn extracted_xml_matches_zip_period_data() -> color_eyre::Result<()> {
+    let temp = temp_dir();
+    let zip = fixture_dir().join("Model_Base_Solution.zip");
+    zip::ZipArchive::new(std::fs::File::open(&zip)?)?.extract(temp.path())?;
+    let xml = temp.path().join("Model Base Solution.xml");
+    let zip_db = temp.path().join("from_zip.duckdb");
+    let xml_db = temp.path().join("from_xml.duckdb");
+    run_convert(&zip, &zip_db);
+    run_convert(&xml, &xml_db);
+
+    let expected = open_connection(&zip_db);
+    let actual = open_connection(&xml_db);
+    assert_eq!(
+        fetch_metadata(&actual)["plexos_file"],
+        xml.to_string_lossy()
+    );
+    let tables = fetch_table_names(&expected, "data", "BASE TABLE");
+    assert_eq!(tables.len(), 43);
+    assert_eq!(fetch_table_names(&actual, "data", "BASE TABLE"), tables);
+    for table in tables {
+        let rows = |con: &Connection| -> duckdb::Result<Vec<(i64, i64, f64)>> {
+            con.prepare(&format!(
+                "SELECT key_id, block_id, value FROM data.\"{table}\" ORDER BY ALL"
+            ))?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect()
+        };
+        assert_eq!(rows(&actual)?, rows(&expected)?, "data.{table}");
+    }
+    Ok(())
+}
+
+#[test]
 fn base_solution_preserves_observed_table_shapes() {
     let fixture_name = "Model_Base_Solution.zip";
     let fixture_dir = fixture_dir();

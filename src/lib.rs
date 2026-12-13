@@ -1513,11 +1513,37 @@ impl SolutionDataset {
         path: P,
         mut report: Option<&mut dyn FnMut(&str)>,
     ) -> Result<Self> {
+        let path = path.as_ref();
         Self::report_progress(&mut report, "Reading XML file");
-        let file = std::fs::File::open(&path)?;
+        let file = std::fs::File::open(path)?;
         Self::report_progress(&mut report, "Parsing XML");
-        self.with_file(path)
-            .with_xml_reader_impl(std::io::BufReader::new(file), report)
+        let mut dataset = self
+            .with_file(path)
+            .with_xml_reader_impl(std::io::BufReader::new(file), report)?;
+
+        // Probe only periods referenced by this XML. Missing BINs are fine for
+        // summaries; conversion checks the periods needed by its selected tables.
+        let periods = dataset
+            .data_tables
+            .iter()
+            .map(|table| table.key.period_type_id)
+            .collect::<std::collections::BTreeSet<_>>();
+        for id in periods {
+            if id < 0 || dataset.period_data.contains_key(&id) {
+                continue;
+            }
+            let bin = path.with_file_name(format!("t_data_{id}.BIN"));
+            match bin.metadata() {
+                Ok(metadata) if !metadata.is_file() => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(eyre!("Cannot inspect {}: {err}", bin.display())),
+                Ok(_) => {},
+            }
+            let file = std::fs::File::open(&bin)
+                .map_err(|err| eyre!("Cannot open {}: {err}", bin.display()))?;
+            dataset.period_data.insert(id, PeriodData::File(file));
+        }
+        Ok(dataset)
     }
 
     pub fn with_xml_string(self, xml: &str) -> Result<Self> {
@@ -2883,10 +2909,13 @@ impl SolutionDataset {
         for plan in plans {
             for index_id in plan.index_ids.iter().copied() {
                 let ki = self.key_index(index_id)?;
-                let period_data = self
-                    .period_data
-                    .get(&ki.period_type_id)
-                    .ok_or_else(|| eyre!("period type not found: {}", ki.period_type_id))?;
+                let period_data = self.period_data.get(&ki.period_type_id).ok_or_else(|| {
+                    eyre!(
+                        "Missing t_data_{}.BIN for '{}'",
+                        ki.period_type_id,
+                        plan.table_name
+                    )
+                })?;
                 if period_data.is_compressed_zip_entry() {
                     period_type_ids.insert(ki.period_type_id);
                 }

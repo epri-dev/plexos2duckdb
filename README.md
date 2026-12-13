@@ -114,6 +114,10 @@ Convert a solution zip file to a duckdb database:
 plexos2duckdb convert --input "Model-DayAhead-Solution.zip" --output "Model-DayAhead-Solution.duckdb"
 ```
 
+For an extracted solution, pass the solution XML file as `--input`. Keep the matching
+`t_data_0.BIN`, `t_data_1.BIN` and other period files beside it. The `print-summary`
+command can read the XML without those files.
+
 If the output database already exists, re-run with `--force` to overwrite it:
 
 ```shell
