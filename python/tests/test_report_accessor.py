@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import os
 import pathlib
+import subprocess
+import sys
 
 import duckdb
 import pytest
@@ -239,3 +241,65 @@ def test_build_report_tree_uses_catalog_paths_not_table_names() -> None:
 
 def test_build_report_tree_empty_input() -> None:
     assert api_module._build_report_tree([]) == {}
+
+
+def test_convert_stream_large_stderr(tmp_path: pathlib.Path) -> None:
+    converter = plexos2duckdb.PLEXOS2DuckDB(executable=sys.executable)
+    acknowledged = tmp_path / "ack"
+    # Bound the test even if the child blocks writing stderr or waiting for the callback.
+    script = """
+import os, pathlib, sys, threading, time
+threading.Timer(10, os._exit, args=(99,)).start()
+sys.stderr.write('x' * (2 * 1024 * 1024))
+print('{"event":"started"}', flush=True)
+while not pathlib.Path(sys.argv[1]).exists():
+    time.sleep(0.01)
+print('conversion failed', file=sys.stderr, flush=True)
+os._exit(1)
+"""
+    events = []
+
+    def on_event(event):
+        events.append(event)
+        acknowledged.touch()
+
+    with pytest.raises(plexos2duckdb.PLEXOS2DuckDBError) as exc:
+        converter._run_convert_stream(["-c", script, str(acknowledged)], on_event)
+    assert events == [{"event": "started"}]
+    assert str(exc.value) == "x" * (2 * 1024 * 1024) + "conversion failed"
+
+
+def test_convert_stream_callback_exception_reaps_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    converter = plexos2duckdb.PLEXOS2DuckDB(executable=sys.executable)
+    script = """
+import time
+print('{"event":"started"}', flush=True)
+time.sleep(10)
+"""
+    popen = subprocess.Popen
+    children = []
+
+    def capture_child(*args, **kwargs):
+        child = popen(*args, **kwargs)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(api_module.subprocess, "Popen", capture_child)
+    error = ValueError("callback failed")
+
+    def on_event(event):
+        raise error
+
+    try:
+        with pytest.raises(ValueError) as exc:
+            converter._run_convert_stream(["-c", script], on_event)
+        assert exc.value is error
+        (child,) = children
+        assert child.returncode is not None and child.returncode != 0
+        assert child.stdout.closed
+    finally:
+        for child in children:
+            child.kill()
+            child.wait()

@@ -4,6 +4,7 @@ import json
 import pathlib
 import shutil
 import subprocess
+import tempfile
 from typing import Any, Callable
 
 import duckdb
@@ -549,36 +550,35 @@ class PLEXOS2DuckDB:
         args: list[str],
         on_event: Callable[[dict[str, Any]], None],
     ) -> list[dict[str, Any]]:
-        process = subprocess.Popen(
-            [str(self._executable), *args],
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
         events: list[dict[str, Any]] = []
-        stdout = process.stdout
-        if stdout is None:
-            process.kill()
-            raise PLEXOS2DuckDBError("Failed to capture conversion output")
+        # Keep stderr separate without letting a full pipe stall stdout events.
+        with tempfile.TemporaryFile(mode="w+") as stderr:
+            process = subprocess.Popen(
+                [str(self._executable), *args],
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=stderr,
+            )
+            try:
+                if process.stdout is None:
+                    raise PLEXOS2DuckDBError("Failed to capture conversion output")
+                with process.stdout as stdout:
+                    for line in stdout:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        event = json.loads(line)
+                        events.append(event)
+                        on_event(event)
+                return_code = process.wait()
+            except BaseException:
+                process.kill()
+                process.wait()
+                raise
 
-        try:
-            for line in stdout:
-                line = line.strip()
-                if not line:
-                    continue
-                event = json.loads(line)
-                events.append(event)
-                on_event(event)
-        finally:
-            stdout.close()
-
-        stderr = process.stderr.read() if process.stderr is not None else ""
-        if process.stderr is not None:
-            process.stderr.close()
-        return_code = process.wait()
-        if return_code != 0:
-            message = stderr.strip() or "Unknown error"
-            raise PLEXOS2DuckDBError(message)
+            if return_code != 0:
+                stderr.seek(0)
+                raise PLEXOS2DuckDBError(stderr.read().strip() or "Unknown error")
         return events
 
     def _run_command(self, args: list[str]) -> subprocess.CompletedProcess[str]:
