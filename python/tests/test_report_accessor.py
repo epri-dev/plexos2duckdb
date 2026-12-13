@@ -309,3 +309,53 @@ time.sleep(10)
         for child in children:
             child.kill()
             child.wait()
+
+
+def _write_metadata_database(path: pathlib.Path, model_name: str) -> pathlib.Path:
+    with duckdb.connect(str(path)) as connection:
+        connection.execute(
+            "CREATE TABLE main.plexos2duckdb (key VARCHAR, value VARCHAR)"
+        )
+        connection.execute(
+            "INSERT INTO main.plexos2duckdb VALUES "
+            "('plexos2duckdb_version', 'test'), ('plexos_file', ?), ('model_name', ?)",
+            [f"{model_name}.zip", model_name],
+        )
+        connection.execute(f'CREATE TABLE main."only_{model_name}" AS SELECT 42 AS x')
+    return path
+
+
+@pytest.mark.parametrize("read_only", [True, False])
+def test_managed_inspection_follows_open_database(
+    tmp_path: pathlib.Path, read_only: bool
+) -> None:
+    a = _write_metadata_database(tmp_path / "a.duckdb", "A")
+    b = _write_metadata_database(tmp_path / "b.duckdb", "B")
+    client = plexos2duckdb.PLEXOS2DuckDB(
+        output_path=a, executable=os.environ.get("PLEXOS2DUCKDB_TEST_EXECUTABLE")
+    )
+    sql = "SELECT value FROM main.plexos2duckdb WHERE key = 'model_name'"
+    connection = client.open(b, read_only=read_only)
+    try:
+        assert client.database == b.resolve()
+        assert client.output_path == a
+        assert client.open() is connection
+        assert client.query(sql) == [("B",)]
+        assert client._load_metadata()["model_name"] == "B"
+        assert {row["table"] for row in client._load_inventory()} == {
+            "plexos2duckdb",
+            "only_B",
+        }
+        for target in (None, b):
+            report = client.inspect(target, format="json")
+            assert report["metadata"]["model_name"] == "B"
+            assert report["inventory"] == client._load_inventory()
+        assert client.query(sql, database=a) == [("A",)]
+        assert client.inspect(a, format="json")["metadata"]["model_name"] == "A"
+        assert connection.execute(sql).fetchall() == [("B",)]
+    finally:
+        client.close()
+
+    assert client.database == a
+    assert client.query(sql) == [("A",)]
+    assert client.inspect(format="json")["metadata"]["model_name"] == "A"

@@ -151,7 +151,7 @@ class PLEXOS2DuckDB:
         self._output_path = self._normalize_output_path(output_path, self._input_path)
         self._read_only = read_only
         self._connection: duckdb.DuckDBPyConnection | None = None
-        self._connection_path = None
+        self._connection_path: pathlib.Path | None = None
 
     def __enter__(self) -> PLEXOS2DuckDB:
         self.open()
@@ -174,6 +174,9 @@ class PLEXOS2DuckDB:
 
     @property
     def database(self) -> pathlib.Path | None:
+        # The managed connection is the default target while it is open.
+        if self._connection_path is not None:
+            return self._connection_path
         return self._output_path
 
     @property
@@ -218,16 +221,26 @@ class PLEXOS2DuckDB:
         format: str = "table",
     ) -> dict[str, Table] | dict[str, Any]:
         database_path = self._resolve_output_path(database)
-        completed = self._run_command(
-            [
-                "inspect",
-                "--input",
-                str(database_path),
-                "--format-diagnostics",
-                "json",
-            ]
-        )
-        payload = json.loads(completed.stdout)
+        if self._managed_connection_for(database_path) is not None:
+            # Reuse the managed connection; a CLI process may conflict with its lock.
+            try:
+                payload = {
+                    "metadata": self._load_metadata(database_path),
+                    "inventory": self._load_inventory(database_path),
+                }
+            except duckdb.Error as error:
+                raise PLEXOS2DuckDBError(str(error)) from error
+        else:
+            completed = self._run_command(
+                [
+                    "inspect",
+                    "--input",
+                    str(database_path),
+                    "--format-diagnostics",
+                    "json",
+                ]
+            )
+            payload = json.loads(completed.stdout)
         if format == "json":
             return payload
         if format != "table":
@@ -243,10 +256,7 @@ class PLEXOS2DuckDB:
         *,
         read_only: bool | None = None,
     ) -> duckdb.DuckDBPyConnection:
-        database_path = self._resolve_output_path(database)
-        # Anchor file identity at open time without turning DuckDB's in-memory names into paths.
-        if not str(database_path).startswith(":memory:"):
-            database_path = database_path.resolve()
+        database_path = self._anchor_path(self._resolve_output_path(database))
         read_only = self._read_only if read_only is None else read_only
         if self._connection is not None:
             if database_path != self._connection_path or read_only != self._read_only:
@@ -413,11 +423,38 @@ class PLEXOS2DuckDB:
     def _quote_ident(self, identifier: str) -> str:
         return '"' + identifier.replace('"', '""') + '"'
 
+    def _anchor_path(self, database_path: pathlib.Path) -> pathlib.Path:
+        # Anchor file identity without turning DuckDB's in-memory names into paths.
+        if str(database_path).startswith(":memory:"):
+            return database_path
+        return database_path.resolve()
+
+    def _managed_connection_for(
+        self, database: str | pathlib.Path | None
+    ) -> duckdb.DuckDBPyConnection | None:
+        """Return the managed connection when it already targets ``database``."""
+        if self._connection is None:
+            return None
+        if database is None:
+            return self._connection
+        if self._anchor_path(pathlib.Path(database)) == self._connection_path:
+            return self._connection
+        return None
+
+    def _inspection_connection(
+        self, database: str | pathlib.Path | None
+    ) -> duckdb.DuckDBPyConnection:
+        # A cursor shares the managed database; closing it keeps the managed connection.
+        managed = self._managed_connection_for(database)
+        if managed is not None:
+            return managed.cursor()
+        return self.connect(database)
+
     def _load_metadata(
         self, database: str | pathlib.Path | None = None
     ) -> dict[str, Any]:
         database_path = self._resolve_output_path(database)
-        connection = self.connect(database_path)
+        connection = self._inspection_connection(database_path)
         try:
             rows = connection.execute(
                 "SELECT key, value FROM main.plexos2duckdb"
@@ -436,7 +473,7 @@ class PLEXOS2DuckDB:
     def _load_inventory(
         self, database: str | pathlib.Path | None = None
     ) -> list[dict[str, Any]]:
-        connection = self.connect(database)
+        connection = self._inspection_connection(database)
         try:
             rows = connection.execute(
                 """
@@ -539,8 +576,8 @@ class PLEXOS2DuckDB:
     def _resolve_output_path(self, database: str | pathlib.Path | None) -> pathlib.Path:
         if database is not None:
             return pathlib.Path(database)
-        if self._output_path is not None:
-            return self._output_path
+        if self.database is not None:
+            return self.database
         raise PLEXOS2DuckDBError(
             "An output DuckDB path is required for this operation. Run `convert()` first, pass `output_path=` in the constructor, or provide `database=` explicitly."
         )
