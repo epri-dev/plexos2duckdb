@@ -161,6 +161,41 @@ with client as db:
     print(db.connection.query("SELECT * FROM information_schema.tables"))
 ```
 
+### External Parquet results
+
+By default, the DuckDB file contains all results. To keep the time series in Parquet and the catalog
+and views in DuckDB, pass an external directory to the converter.
+
+```shell
+plexos2duckdb convert --input "Model DAY_AHEAD Solution.zip" --output solution.duckdb \
+  --external-data-parquet-dir exports
+```
+
+Relative directories resolve beside the output database. Keep the run directory with its database.
+
+```text
+solution.duckdb
+exports/plexos2duckdb-data-<run>/
+└── results/phase=ST/period=Interval/parent_class=System/collection=Generators/
+    ├── property=Generation/part-00000.parquet
+    └── property=Units Generating/part-00000.parquet
+```
+
+For a direct Hive scan, use the `results` directory from a single run. DuckDB also interprets
+`key=value` directories **above** the dataset as partitions. If an ancestor such as `value=123` or
+`block_id=999` could override a column, use the generated views instead.
+
+```sql
+SELECT parent_class, collection, property, count(*)
+FROM read_parquet(
+    main.plexos2duckdb_external_data_root() || '/results/**/*.parquet',
+    hive_partitioning = true,
+    hive_types_autocast = false
+)
+WHERE phase = 'ST' AND period = 'Interval'
+GROUP BY ALL;
+```
+
 ### Database
 
 <img width="900" height="875" alt="image" src="https://github.com/user-attachments/assets/5e0f46b9-77ab-4238-84fa-0492042e13f1" />
