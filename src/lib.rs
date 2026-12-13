@@ -763,7 +763,15 @@ struct DataRangeWriteTask {
     period_offset: i64,
 }
 
-#[derive(Debug)]
+enum DataWriter<'a> {
+    Direct(duckdb::Connection),
+    Parquet {
+        layout: &'a ExternalParquetLayout,
+        files: &'a mut StagedDataFiles,
+    },
+}
+
+#[derive(Debug, Default)]
 struct StagedDataFiles {
     table_files: std::collections::BTreeMap<String, Vec<std::path::PathBuf>>,
 }
@@ -863,12 +871,6 @@ impl DataValueMetadata {
             .checked_add(self.period_offset)
             .and_then(|v| v.checked_add(1))
             .ok_or_else(|| eyre!("block_id overflow for key_id {}", self.key_id))
-    }
-}
-
-impl StagedDataFiles {
-    fn new(table_files: std::collections::BTreeMap<String, Vec<std::path::PathBuf>>) -> Self {
-        Self { table_files }
     }
 }
 
@@ -1083,28 +1085,13 @@ struct MaterializedPeriodDataFiles {
 
 #[derive(Debug)]
 enum DataWriteWorkerEvent {
-    TableStarted {
-        worker_id: usize,
-        index: usize,
-        table_name: String,
-        keys: usize,
-        rows: u64,
-    },
-    TableProgress {
-        worker_id: usize,
-        index: usize,
-        rows: u64,
-    },
+    Progress(ProgressEvent),
     TableCompleted {
         worker_id: usize,
         index: usize,
         table_name: String,
         keys: usize,
         rows: u64,
-    },
-    Finished {
-        worker_id: usize,
-        completed: usize,
     },
 }
 
@@ -2815,7 +2802,7 @@ impl SolutionDataset {
         let materialized_period_data =
             self.prepare_period_data_for_plans(&plans, staging_parent.as_path(), progress)?;
 
-        if let Some(external_data_parquet_dir) = external_data_parquet_dir {
+        let run_dir = if let Some(external_data_parquet_dir) = external_data_parquet_dir {
             let parent =
                 Self::resolve_external_data_parquet_dir(db_path, external_data_parquet_dir)?;
             std::fs::create_dir_all(&parent)?;
@@ -2823,26 +2810,23 @@ impl SolutionDataset {
             let run_dir = tempfile::Builder::new()
                 .prefix("plexos2duckdb-data-")
                 .tempdir_in(parent)?;
-            let layout = ExternalParquetLayout::new(run_dir.path(), data_tables)?;
-            self.populate_table_data_external_parquet(
-                con,
-                plans,
-                data_write_threads,
-                &layout,
-                materialized_period_data.as_ref(),
-                progress,
-            )?;
-            Ok(Some(run_dir))
+            Some(run_dir)
         } else {
-            self.populate_table_data_direct(
-                con,
-                plans,
-                data_write_threads,
-                materialized_period_data.as_ref(),
-                progress,
-            )?;
-            Ok(None)
-        }
+            None
+        };
+        let layout = run_dir
+            .as_ref()
+            .map(|dir| ExternalParquetLayout::new(dir.path(), data_tables))
+            .transpose()?;
+        self.write_data_tables(
+            con,
+            plans,
+            data_write_threads,
+            layout.as_ref(),
+            materialized_period_data.as_ref(),
+            progress,
+        )?;
+        Ok(run_dir)
     }
 
     fn build_data_table_plans(
@@ -3042,14 +3026,20 @@ impl SolutionDataset {
         })
     }
 
-    fn populate_table_data_direct(
+    fn write_data_tables(
         &self,
-        con: &duckdb::Connection,
-        plans: Vec<DataTableWritePlan>,
+        con: &mut duckdb::Connection,
+        mut plans: Vec<DataTableWritePlan>,
         configured_threads: Option<usize>,
+        layout: Option<&ExternalParquetLayout>,
         materialized_period_data: Option<&MaterializedPeriodDataFiles>,
         progress: &mut Option<&mut dyn FnMut(DuckdbProgress)>,
     ) -> Result<()> {
+        if layout.is_some() {
+            for plan in &mut plans {
+                self.order_parquet_series(&mut plan.index_ids)?;
+            }
+        }
         let total_tables = plans.len();
         let total_tasks = plans.iter().map(|plan| plan.index_ids.len().max(1)).sum();
         let worker_count = Self::resolve_data_write_threads(total_tasks, configured_threads);
@@ -3061,20 +3051,35 @@ impl SolutionDataset {
             let (remaining_parts, _) = table_progress.entry(plan.table_name.clone()).or_default();
             *remaining_parts += 1;
         }
+        let target = if layout.is_some() {
+            "external parquet tables"
+        } else {
+            "BIN tables directly to DuckDB"
+        };
         Self::report_duckdb_progress(
             progress,
             &format!(
-                "Writing BIN tables directly to DuckDB with {worker_count} workers ({} partitions)",
+                "Writing {target} with {worker_count} workers ({} partitions)",
                 plans.len()
             ),
         );
-        con.execute_batch(
-            "SET preserve_insertion_order = false;
-             SET threads = 1;",
-        )?;
-        let worker_connections = (0..worker_count)
-            .map(|_| con.try_clone())
-            .collect::<duckdb::Result<Vec<_>>>()?;
+
+        let mut staged_files = Vec::new();
+        let workers = if let Some(layout) = layout {
+            staged_files.resize_with(worker_count, StagedDataFiles::default);
+            staged_files
+                .iter_mut()
+                .map(|files| DataWriter::Parquet { layout, files })
+                .collect()
+        } else {
+            con.execute_batch(
+                "SET preserve_insertion_order = false;
+                 SET threads = 1;",
+            )?;
+            (0..worker_count)
+                .map(|_| con.try_clone().map(DataWriter::Direct))
+                .collect::<duckdb::Result<Vec<_>>>()?
+        };
         if let Some(report) = progress.as_mut() {
             report(DuckdbProgress::Event(ProgressEvent::DataWriteStart {
                 rows: total_rows,
@@ -3086,14 +3091,14 @@ impl SolutionDataset {
         let (tx, rx) = std::sync::mpsc::channel::<DataWriteWorkerEvent>();
         std::thread::scope(|scope| -> Result<()> {
             let mut handles = Vec::with_capacity(worker_count);
-            for (worker_idx, worker_con) in worker_connections.into_iter().enumerate() {
+            for (worker_idx, mut writer) in workers.into_iter().enumerate() {
                 let worker_tx = tx.clone();
                 let queue = &queue;
-                handles.push(scope.spawn(move || -> Result<()> {
-                    let result = self.write_data_table_plans_to_duckdb(
+                handles.push(scope.spawn(move || {
+                    let result = self.write_data_table_plans(
                         worker_idx,
                         queue,
-                        &worker_con,
+                        &mut writer,
                         materialized_period_data,
                         &worker_tx,
                     );
@@ -3105,92 +3110,12 @@ impl SolutionDataset {
             }
             drop(tx);
 
-            let mut completed_tables = 0usize;
-            for event in rx {
-                match event {
-                    DataWriteWorkerEvent::TableStarted {
-                        worker_id,
-                        index,
-                        table_name,
-                        keys,
-                        rows,
-                    } => {
-                        if let Some(report) = progress.as_mut() {
-                            report(DuckdbProgress::Event(ProgressEvent::DataWorkerTableStart {
-                                worker_id,
-                                index,
-                                table_name,
-                                keys,
-                                rows,
-                            }));
-                        }
-                    },
-                    DataWriteWorkerEvent::TableProgress {
-                        worker_id,
-                        index,
-                        rows,
-                    } => {
-                        if let Some(report) = progress.as_mut() {
-                            report(DuckdbProgress::Event(
-                                ProgressEvent::DataWorkerTableProgress {
-                                    worker_id,
-                                    index,
-                                    rows,
-                                },
-                            ));
-                        }
-                    },
-                    DataWriteWorkerEvent::TableCompleted {
-                        worker_id,
-                        index,
-                        table_name,
-                        keys,
-                        rows,
-                    } => {
-                        if let Some(report) = progress.as_mut() {
-                            report(DuckdbProgress::Event(ProgressEvent::DataWorkerTableEnd {
-                                worker_id,
-                                index,
-                                rows,
-                            }));
-                        }
-
-                        let (remaining_parts, completed_keys) = table_progress
-                            .get_mut(&table_name)
-                            .ok_or_else(|| eyre!("Unexpected completed table: {table_name}"))?;
-                        *remaining_parts = remaining_parts.checked_sub(1).ok_or_else(|| {
-                            eyre!("Too many completed partitions for table: {table_name}")
-                        })?;
-                        *completed_keys += keys;
-                        if *remaining_parts != 0 {
-                            continue;
-                        }
-                        let keys = *completed_keys;
-                        completed_tables += 1;
-                        if let Some(report) = progress.as_mut() {
-                            report(DuckdbProgress::Event(ProgressEvent::DataTableStart {
-                                index: completed_tables,
-                                total: total_tables,
-                                table_name,
-                                keys,
-                            }));
-                            report(DuckdbProgress::Event(ProgressEvent::DataTableEnd));
-                        }
-                    },
-                    DataWriteWorkerEvent::Finished {
-                        worker_id,
-                        completed,
-                    } => {
-                        if let Some(report) = progress.as_mut() {
-                            report(DuckdbProgress::Event(ProgressEvent::DataWorkerFinished {
-                                worker_id,
-                                completed,
-                            }));
-                        }
-                    },
-                }
+            let completed_tables =
+                Self::report_data_write_events(rx, table_progress, total_tables, progress)?;
+            if layout.is_some() {
+                Self::report_duckdb_progress(progress, "Finalizing external parquet files");
             }
-
+            // Join every worker before returning the first error in worker order.
             let results = handles
                 .into_iter()
                 .enumerate()
@@ -3210,80 +3135,146 @@ impl SolutionDataset {
                 ));
             }
             Ok(())
-        })
-    }
+        })?;
 
-    fn write_data_table_plans_to_duckdb(
-        &self,
-        worker_idx: usize,
-        queue: &DataWriteQueue,
-        con: &duckdb::Connection,
-        materialized_period_data: Option<&MaterializedPeriodDataFiles>,
-        worker_tx: &std::sync::mpsc::Sender<DataWriteWorkerEvent>,
-    ) -> Result<()> {
-        let mut completed = 0;
-        while let Some((_, table_plan)) = queue.next()? {
-            let worker_table_index = completed + 1;
-            let table_name = table_plan.table_name.clone();
-            let keys = table_plan.index_ids.len();
-            let rows = u64::try_from(table_plan.estimated_values)?;
-            worker_tx
-                .send(DataWriteWorkerEvent::TableStarted {
-                    worker_id: worker_idx,
-                    index: worker_table_index,
-                    table_name: table_name.clone(),
-                    keys,
-                    rows,
-                })
-                .map_err(|_| eyre!("Data write progress receiver stopped"))?;
-
-            con.execute_batch("BEGIN TRANSACTION;")?;
-            let mut appender = con.appender_to_db(&table_name, "data")?;
-            self.write_data_table_to_appender(
-                &mut appender,
-                &table_plan,
-                materialized_period_data,
-                |rows| {
-                    worker_tx
-                        .send(DataWriteWorkerEvent::TableProgress {
-                            worker_id: worker_idx,
-                            index: worker_table_index,
-                            rows,
-                        })
-                        .map_err(|_| eyre!("Data write progress receiver stopped"))
-                },
-            )?;
-            appender.flush()?;
-            drop(appender);
-            con.execute_batch("COMMIT;")?;
-            completed = worker_table_index;
-
-            worker_tx
-                .send(DataWriteWorkerEvent::TableCompleted {
-                    worker_id: worker_idx,
-                    index: worker_table_index,
-                    table_name,
-                    keys,
-                    rows,
-                })
-                .map_err(|_| eyre!("Data write progress receiver stopped"))?;
+        if let Some(layout) = layout {
+            Self::report_duckdb_progress(progress, "Creating external parquet data views");
+            self.create_external_parquet_data_views(con, &layout.root, &staged_files, progress)?;
         }
-        worker_tx
-            .send(DataWriteWorkerEvent::Finished {
-                worker_id: worker_idx,
-                completed,
-            })
-            .map_err(|_| eyre!("Data write progress receiver stopped"))?;
         Ok(())
     }
 
-    fn write_data_table_to_appender(
+    fn report_data_write_events(
+        events: std::sync::mpsc::Receiver<DataWriteWorkerEvent>,
+        mut table_progress: std::collections::BTreeMap<String, (usize, usize)>,
+        total_tables: usize,
+        progress: &mut Option<&mut dyn FnMut(DuckdbProgress)>,
+    ) -> Result<usize> {
+        let mut report = |event| {
+            if let Some(callback) = progress.as_mut() {
+                callback(DuckdbProgress::Event(event));
+            }
+        };
+        let mut completed_tables = 0;
+        for event in events {
+            match event {
+                DataWriteWorkerEvent::Progress(event) => report(event),
+                DataWriteWorkerEvent::TableCompleted {
+                    worker_id,
+                    index,
+                    table_name,
+                    keys,
+                    rows,
+                } => {
+                    report(ProgressEvent::DataWorkerTableEnd {
+                        worker_id,
+                        index,
+                        rows,
+                    });
+                    let (remaining_parts, completed_keys) = table_progress
+                        .get_mut(&table_name)
+                        .ok_or_else(|| eyre!("Unexpected completed table: {table_name}"))?;
+                    *remaining_parts = remaining_parts.checked_sub(1).ok_or_else(|| {
+                        eyre!("Too many completed partitions for table: {table_name}")
+                    })?;
+                    *completed_keys += keys;
+                    if *remaining_parts == 0 {
+                        completed_tables += 1;
+                        report(ProgressEvent::DataTableStart {
+                            index: completed_tables,
+                            total: total_tables,
+                            table_name,
+                            keys: *completed_keys,
+                        });
+                        report(ProgressEvent::DataTableEnd);
+                    }
+                },
+            }
+        }
+        Ok(completed_tables)
+    }
+
+    fn write_data_table_plans(
         &self,
-        appender: &mut duckdb::Appender<'_>,
+        worker_id: usize,
+        queue: &DataWriteQueue,
+        writer: &mut DataWriter<'_>,
+        materialized_period_data: Option<&MaterializedPeriodDataFiles>,
+        worker_tx: &std::sync::mpsc::Sender<DataWriteWorkerEvent>,
+    ) -> Result<()> {
+        let send = |event| {
+            worker_tx
+                .send(event)
+                .map_err(|_| eyre!("Data write progress receiver stopped"))
+        };
+        let report = |event| send(DataWriteWorkerEvent::Progress(event));
+        let mut completed = 0;
+        while let Some((part_id, plan)) = queue.next()? {
+            let index = completed + 1;
+            let keys = plan.index_ids.len();
+            let rows = u64::try_from(plan.estimated_values)?;
+            report(ProgressEvent::DataWorkerTableStart {
+                worker_id,
+                index,
+                table_name: plan.table_name.clone(),
+                keys,
+                rows,
+            })?;
+            let report_rows = |rows| {
+                report(ProgressEvent::DataWorkerTableProgress {
+                    worker_id,
+                    index,
+                    rows,
+                })
+            };
+            match writer {
+                DataWriter::Direct(con) => {
+                    self.write_data_table_to_duckdb(
+                        con,
+                        &plan,
+                        materialized_period_data,
+                        report_rows,
+                    )?;
+                },
+                DataWriter::Parquet { layout, files } => {
+                    let path = layout.part_path(&plan.table_name, part_id)?;
+                    self.write_data_table_to_parquet(
+                        &path,
+                        &plan,
+                        materialized_period_data,
+                        report_rows,
+                    )?;
+                    files
+                        .table_files
+                        .entry(plan.table_name.clone())
+                        .or_default()
+                        .push(path);
+                },
+            }
+            completed = index;
+            send(DataWriteWorkerEvent::TableCompleted {
+                worker_id,
+                index,
+                table_name: plan.table_name,
+                keys,
+                rows,
+            })?;
+        }
+        report(ProgressEvent::DataWorkerFinished {
+            worker_id,
+            completed,
+        })
+    }
+
+    fn write_data_table_to_duckdb(
+        &self,
+        con: &duckdb::Connection,
         plan: &DataTableWritePlan,
         materialized_period_data: Option<&MaterializedPeriodDataFiles>,
         report_rows: impl FnMut(u64) -> Result<()>,
     ) -> Result<()> {
+        con.execute_batch("BEGIN TRANSACTION;")?;
+        let mut appender = con.appender_to_db(&plan.table_name, "data")?;
         self.write_data_table_batches(
             plan,
             materialized_period_data,
@@ -3292,7 +3283,11 @@ impl SolutionDataset {
                 Ok(())
             },
             report_rows,
-        )
+        )?;
+        appender.flush()?;
+        drop(appender);
+        con.execute_batch("COMMIT;")?;
+        Ok(())
     }
 
     fn order_parquet_series(&self, index_ids: &mut [usize]) -> Result<()> {
@@ -3316,255 +3311,14 @@ impl SolutionDataset {
         Ok(())
     }
 
-    fn populate_table_data_external_parquet(
-        &self,
-        con: &mut duckdb::Connection,
-        mut plans: Vec<DataTableWritePlan>,
-        configured_threads: Option<usize>,
-        layout: &ExternalParquetLayout,
-        materialized_period_data: Option<&MaterializedPeriodDataFiles>,
-        progress: &mut Option<&mut dyn FnMut(DuckdbProgress)>,
-    ) -> Result<()> {
-        for plan in &mut plans {
-            self.order_parquet_series(&mut plan.index_ids)?;
-        }
-        let total_tables = plans.len();
-        let total_tasks = plans.iter().map(|plan| plan.index_ids.len().max(1)).sum();
-        let worker_count = Self::resolve_data_write_threads(total_tasks, configured_threads);
-        let plans = self.partition_data_table_plans(plans, worker_count)?;
-        let worker_count = worker_count.min(plans.len());
-        let total_rows = Self::planned_data_rows(&plans)?;
-        let mut table_progress = std::collections::BTreeMap::<String, (usize, usize)>::new();
-        for plan in &plans {
-            let (remaining_parts, _) = table_progress.entry(plan.table_name.clone()).or_default();
-            *remaining_parts += 1;
-        }
-        Self::report_duckdb_progress(
-            progress,
-            &format!(
-                "Writing external parquet tables with {worker_count} workers ({} partitions)",
-                plans.len()
-            ),
-        );
-        if let Some(report) = progress.as_mut() {
-            report(DuckdbProgress::Event(ProgressEvent::DataWriteStart {
-                rows: total_rows,
-                partitions: plans.len(),
-                workers: worker_count,
-            }));
-        }
-
-        let queue = DataWriteQueue::new(plans);
-        let (tx, rx) = std::sync::mpsc::channel::<DataWriteWorkerEvent>();
-        let staged_files = std::thread::scope(|scope| -> Result<Vec<StagedDataFiles>> {
-            let mut handles = Vec::with_capacity(worker_count);
-            for worker_idx in 0..worker_count {
-                let worker_tx = tx.clone();
-                let queue = &queue;
-                handles.push(scope.spawn(move || -> Result<StagedDataFiles> {
-                    let result = self.write_data_table_plans_to_parquet_files(
-                        worker_idx,
-                        queue,
-                        layout,
-                        materialized_period_data,
-                        &worker_tx,
-                    );
-                    if result.is_err() {
-                        queue.cancel();
-                    }
-                    result.map(StagedDataFiles::new)
-                }));
-            }
-            drop(tx);
-
-            let mut completed_tables = 0usize;
-            for event in rx {
-                match event {
-                    DataWriteWorkerEvent::TableStarted {
-                        worker_id,
-                        index,
-                        table_name,
-                        keys,
-                        rows,
-                    } => {
-                        if let Some(report) = progress.as_mut() {
-                            report(DuckdbProgress::Event(ProgressEvent::DataWorkerTableStart {
-                                worker_id,
-                                index,
-                                table_name,
-                                keys,
-                                rows,
-                            }));
-                        }
-                    },
-                    DataWriteWorkerEvent::TableProgress {
-                        worker_id,
-                        index,
-                        rows,
-                    } => {
-                        if let Some(report) = progress.as_mut() {
-                            report(DuckdbProgress::Event(
-                                ProgressEvent::DataWorkerTableProgress {
-                                    worker_id,
-                                    index,
-                                    rows,
-                                },
-                            ));
-                        }
-                    },
-                    DataWriteWorkerEvent::TableCompleted {
-                        worker_id,
-                        index,
-                        table_name,
-                        keys,
-                        rows,
-                    } => {
-                        if let Some(report) = progress.as_mut() {
-                            report(DuckdbProgress::Event(ProgressEvent::DataWorkerTableEnd {
-                                worker_id,
-                                index,
-                                rows,
-                            }));
-                        }
-
-                        let (remaining_parts, completed_keys) = table_progress
-                            .get_mut(&table_name)
-                            .ok_or_else(|| eyre!("Unexpected completed table: {table_name}"))?;
-                        *remaining_parts = remaining_parts.checked_sub(1).ok_or_else(|| {
-                            eyre!("Too many completed partitions for table: {table_name}")
-                        })?;
-                        *completed_keys += keys;
-                        if *remaining_parts != 0 {
-                            continue;
-                        }
-                        let keys = *completed_keys;
-                        completed_tables += 1;
-                        if let Some(report) = progress.as_mut() {
-                            report(DuckdbProgress::Event(ProgressEvent::DataTableStart {
-                                index: completed_tables,
-                                total: total_tables,
-                                table_name,
-                                keys,
-                            }));
-                            report(DuckdbProgress::Event(ProgressEvent::DataTableEnd));
-                        }
-                    },
-                    DataWriteWorkerEvent::Finished {
-                        worker_id,
-                        completed,
-                    } => {
-                        if let Some(report) = progress.as_mut() {
-                            report(DuckdbProgress::Event(ProgressEvent::DataWorkerFinished {
-                                worker_id,
-                                completed,
-                            }));
-                        }
-                    },
-                }
-            }
-
-            Self::report_duckdb_progress(progress, "Finalizing external parquet files");
-            let results = handles
-                .into_iter()
-                .enumerate()
-                .map(|(worker_idx, handle)| {
-                    handle
-                        .join()
-                        .map_err(|_| eyre!("Data worker {} panicked", worker_idx + 1))?
-                        .map_err(|err| eyre!("Data worker {} failed: {err}", worker_idx + 1))
-                })
-                .collect::<Vec<_>>();
-            let staged_files = results.into_iter().collect::<Result<Vec<_>>>()?;
-            if completed_tables != total_tables {
-                return Err(eyre!(
-                    "Data workers stopped before all tables completed ({completed_tables}/{total_tables})"
-                ));
-            }
-            Ok(staged_files)
-        })?;
-
-        Self::report_duckdb_progress(progress, "Creating external parquet data views");
-        self.create_external_parquet_data_views(con, &layout.root, &staged_files, progress)?;
-        Ok(())
-    }
-
-    fn write_data_table_plans_to_parquet_files(
-        &self,
-        worker_idx: usize,
-        queue: &DataWriteQueue,
-        layout: &ExternalParquetLayout,
-        materialized_period_data: Option<&MaterializedPeriodDataFiles>,
-        worker_tx: &std::sync::mpsc::Sender<DataWriteWorkerEvent>,
-    ) -> Result<std::collections::BTreeMap<String, Vec<std::path::PathBuf>>> {
-        let mut completed = 0;
-        let mut table_files = std::collections::BTreeMap::<String, Vec<std::path::PathBuf>>::new();
-
-        while let Some((part_id, table_plan)) = queue.next()? {
-            let worker_table_index = completed + 1;
-            let table_name = table_plan.table_name.clone();
-            let keys = table_plan.index_ids.len();
-            let rows = u64::try_from(table_plan.estimated_values)?;
-            worker_tx
-                .send(DataWriteWorkerEvent::TableStarted {
-                    worker_id: worker_idx,
-                    index: worker_table_index,
-                    table_name: table_name.clone(),
-                    keys,
-                    rows,
-                })
-                .map_err(|_| eyre!("Data write progress receiver stopped"))?;
-
-            let parquet_path = layout.part_path(&table_name, part_id)?;
-            let mut writer = Self::open_data_parquet_writer(&parquet_path)?;
-            self.write_data_table_to_parquet(
-                &mut writer,
-                &table_plan,
-                materialized_period_data,
-                |rows| {
-                    worker_tx
-                        .send(DataWriteWorkerEvent::TableProgress {
-                            worker_id: worker_idx,
-                            index: worker_table_index,
-                            rows,
-                        })
-                        .map_err(|_| eyre!("Data write progress receiver stopped"))
-                },
-            )?;
-            writer.close()?;
-
-            table_files
-                .entry(table_name.clone())
-                .or_default()
-                .push(parquet_path);
-
-            completed = worker_table_index;
-            worker_tx
-                .send(DataWriteWorkerEvent::TableCompleted {
-                    worker_id: worker_idx,
-                    index: worker_table_index,
-                    table_name,
-                    keys,
-                    rows,
-                })
-                .map_err(|_| eyre!("Data write progress receiver stopped"))?;
-        }
-        worker_tx
-            .send(DataWriteWorkerEvent::Finished {
-                worker_id: worker_idx,
-                completed,
-            })
-            .map_err(|_| eyre!("Data write progress receiver stopped"))?;
-
-        Ok(table_files)
-    }
-
     fn write_data_table_to_parquet(
         &self,
-        writer: &mut ArrowWriter<std::fs::File>,
+        path: &std::path::Path,
         plan: &DataTableWritePlan,
         materialized_period_data: Option<&MaterializedPeriodDataFiles>,
         report_rows: impl FnMut(u64) -> Result<()>,
     ) -> Result<()> {
+        let mut writer = Self::open_data_parquet_writer(path)?;
         self.write_data_table_batches(
             plan,
             materialized_period_data,
@@ -3573,7 +3327,9 @@ impl SolutionDataset {
                 Ok(())
             },
             report_rows,
-        )
+        )?;
+        writer.close()?;
+        Ok(())
     }
 
     fn write_data_table_batches(
@@ -5336,8 +5092,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn parquet_parts_follow_sample_order_even_when_larger_parts_run_first() -> Result<()> {
+    fn partitioned_data_table() -> (SolutionDataset, DataTableWritePlan) {
         let mut dataset = SolutionDataset::default();
         for (key_id, sample_id, membership_id, band_id, length) in [
             (1, 2, 1, 1, 250_000),
@@ -5361,11 +5116,17 @@ mod tests {
                 ..Default::default()
             });
         }
-        let mut plan = DataTableWritePlan {
+        let plan = DataTableWritePlan {
             table_name: "Generation".into(),
             index_ids: vec![0, 1, 2, 3],
             estimated_values: 400_000,
         };
+        (dataset, plan)
+    }
+
+    #[test]
+    fn parquet_parts_follow_sample_order_even_when_larger_parts_run_first() -> Result<()> {
+        let (dataset, mut plan) = partitioned_data_table();
         dataset.order_parquet_series(&mut plan.index_ids)?;
         let queue = DataWriteQueue::new(dataset.partition_data_table_plans(vec![plan], 2)?);
         let (part, larger) = queue.next()?.unwrap();
@@ -5373,6 +5134,93 @@ mod tests {
         let (part, smaller) = queue.next()?.unwrap();
         assert_eq!((part, smaller.index_ids), (0, vec![3, 2, 1]));
         assert!(queue.next()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn data_workers_report_partitioned_table_once() -> Result<()> {
+        let (mut dataset, plan) = partitioned_data_table();
+        let bin = tempfile::tempfile()?;
+        bin.set_len(250_000 * 8)?;
+        dataset.period_data.insert(0, PeriodData::File(bin));
+        let dir = tempfile::tempdir()?;
+        let layout = ExternalParquetLayout {
+            root: dir.path().to_owned(),
+            table_dirs: [(plan.table_name.clone(), dir.path().to_owned())].into(),
+        };
+
+        for target in [None, Some(&layout)] {
+            let mut con = duckdb::Connection::open_in_memory()?;
+            con.execute_batch("CREATE SCHEMA data;")?;
+            if target.is_none() {
+                dataset.create_data_table(&mut con, &plan)?;
+            }
+            let mut events = Vec::new();
+            dataset.write_data_tables(
+                &mut con,
+                vec![plan.clone()],
+                Some(2),
+                target,
+                None,
+                &mut Some(&mut |update| {
+                    if let DuckdbProgress::Event(event) = update {
+                        events.push(event);
+                    }
+                }),
+            )?;
+            let mut partitions = 0;
+            let mut tables = 0;
+            let mut finished = Vec::new();
+            assert!(matches!(
+                events[0],
+                ProgressEvent::DataWriteStart {
+                    rows: 400_000,
+                    partitions: 2,
+                    workers: 2
+                }
+            ));
+            for event in events {
+                match event {
+                    ProgressEvent::DataWorkerTableEnd { .. } => partitions += 1,
+                    ProgressEvent::DataTableStart {
+                        index,
+                        total,
+                        table_name,
+                        keys,
+                    } => {
+                        assert_eq!((index, total, keys, partitions), (1, 1, 4, 2));
+                        assert_eq!(table_name, plan.table_name);
+                        tables += 1;
+                    },
+                    ProgressEvent::DataWorkerFinished { completed, .. } => finished.push(completed),
+                    _ => {},
+                }
+            }
+            assert_eq!(
+                (tables, finished.len(), finished.iter().sum::<usize>()),
+                (1, 2, 2)
+            );
+            let rows: i64 =
+                con.query_row("SELECT count(*) FROM data.Generation", [], |r| r.get(0))?;
+            assert_eq!(rows, 400_000);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn data_workers_surface_write_error_before_incomplete_table_error() -> Result<()> {
+        let (mut dataset, plan) = partitioned_data_table();
+        dataset.key_index[0].position = 1;
+        let mut con = duckdb::Connection::open_in_memory()?;
+        con.execute_batch("CREATE SCHEMA data;")?;
+        dataset.create_data_table(&mut con, &plan)?;
+        let error = dataset
+            .write_data_tables(&mut con, vec![plan], Some(1), None, None, &mut None)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Data worker 1 failed: BIN position misaligned for key_id 1 (pos_bytes=1)"
+        );
         Ok(())
     }
 
