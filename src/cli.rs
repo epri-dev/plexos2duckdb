@@ -269,6 +269,8 @@ fn resolve_output_path(
         output_path
     };
     ensure_output_is_not_input(&output_path, input)?;
+    plexos2duckdb::validate_duckdb_output_path(&output_path)
+        .map_err(|err| eyre!("{err} with `--output`"))?;
     // Fail fast on a known collision, but leave the destination untouched until publication.
     if !force && output_path.try_exists()? {
         return Err(eyre!(

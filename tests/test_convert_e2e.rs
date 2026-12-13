@@ -1157,3 +1157,118 @@ fn convert_force_never_replaces_its_own_input() {
     run_convert_with_args(&source_path, &output_path, &["--force"]);
     assert_database_basics(&output_path, &source_path);
 }
+
+fn run_convert_expect_failure(args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_plexos2duckdb"))
+        .arg("convert")
+        .args(args)
+        .arg("--no-progress-bar")
+        .output()
+        .expect("run plexos2duckdb convert");
+    assert!(
+        !output.status.success(),
+        "conversion unexpectedly succeeded for {args:?}"
+    );
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn assert_report_matches_data(con: &Connection, catalog: &str) {
+    let prefix = if catalog.is_empty() {
+        String::new()
+    } else {
+        format!("\"{catalog}\".")
+    };
+    let table: String = con
+        .query_row(
+            &format!("SELECT min(table_name) FROM {prefix}processed.result_tables"),
+            [],
+            |row| row.get(0),
+        )
+        .expect("query result catalog");
+    let (report_rows, data_rows): (i64, i64) = con
+        .query_row(
+            &format!(
+                "SELECT (SELECT count(*) FROM {prefix}report.\"{table}\"),
+                        (SELECT count(*) FROM {prefix}data.\"{table}\")"
+            ),
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap_or_else(|err| panic!("query {prefix}report.{table}: {err}"));
+    assert!(data_rows > 0, "{prefix}data.{table} is empty");
+    assert_eq!(report_rows, data_rows, "{prefix}report.{table} row count");
+}
+
+#[test]
+fn convert_rejects_output_names_that_shadow_generated_schemas() {
+    let source_path = fixture_dir().join("Model_Base_ST_Solution.zip");
+    let temp_dir = temp_dir();
+    // DuckDB names the catalog after the file name up to the first dot, case-insensitively.
+    for name in [
+        "data.duckdb",
+        "RAW.duckdb",
+        "processed.v1.duckdb",
+        "Report.db",
+        "raw",
+    ] {
+        let output_path = temp_dir.path().join(name);
+        let stderr = run_convert_expect_failure(&[
+            "--input",
+            source_path.to_str().expect("fixture path utf8"),
+            "--output",
+            output_path.to_str().expect("output path utf8"),
+        ]);
+        assert!(
+            stderr.contains("Unsupported DuckDB output file name") && stderr.contains("--output"),
+            "unexpected error for {name}:\n{stderr}"
+        );
+    }
+
+    // The default output name comes from the input name, so it is checked the same way.
+    let source_copy = temp_dir.path().join("data.zip");
+    std::fs::copy(&source_path, &source_copy).expect("copy fixture");
+    let stderr =
+        run_convert_expect_failure(&["--input", source_copy.to_str().expect("fixture path utf8")]);
+    assert!(
+        stderr.contains("\"data.duckdb\""),
+        "unexpected error for default output:\n{stderr}"
+    );
+
+    let entries = std::fs::read_dir(temp_dir.path())
+        .expect("read temp dir")
+        .map(|entry| entry.expect("temp dir entry").file_name())
+        .collect::<Vec<_>>();
+    assert_eq!(entries, vec![std::ffi::OsString::from("data.zip")]);
+}
+
+#[test]
+fn native_and_external_reports_work_when_opened_or_attached_under_any_safe_name() {
+    let source_path = fixture_dir().join("Model_Base_ST_Solution.zip");
+    let temp_dir = temp_dir();
+    let native_path = temp_dir.path().join("main.duckdb");
+    let external_path = temp_dir.path().join("external").join("main.duckdb");
+    std::fs::create_dir(external_path.parent().expect("external parent"))
+        .expect("create external dir");
+    run_convert(&source_path, &native_path);
+    run_convert_with_args(
+        &source_path,
+        &external_path,
+        &["--external-data-parquet-dir", "parquet"],
+    );
+
+    for db_path in [&native_path, &external_path] {
+        // `main` is also DuckDB's default schema, which the external views use.
+        assert_report_matches_data(&open_connection(db_path), "");
+
+        // Views must not depend on the catalog name chosen when the file is attached.
+        for alias in ["plexos", "Main_Results"] {
+            let con = Connection::open_in_memory().expect("open in-memory duckdb");
+            con.execute_batch(&format!(
+                "ATTACH '{}' AS \"{alias}\" (READ_ONLY);",
+                db_path.to_str().expect("db path utf8").replace('\'', "''")
+            ))
+            .expect("attach generated database");
+            assert_report_matches_data(&con, alias);
+        }
+    }
+}

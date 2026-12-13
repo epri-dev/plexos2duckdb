@@ -558,3 +558,47 @@ fn overwrite_rejects_standalone_period_data_file() -> Result<()> {
     assert_output_rejected_as_source(&dataset, &bin_path, &bin_path)?;
     Ok(())
 }
+
+#[test]
+fn duckdb_output_names_must_not_shadow_generated_schemas() {
+    for name in [
+        "data.duckdb",
+        "Data.duckdb",
+        "RAW.db",
+        "processed",
+        "processed.v1.duckdb",
+        ".report.duckdb",
+        "out/raw.duckdb",
+    ] {
+        let err = validate_duckdb_output_path(std::path::Path::new(name)).expect_err(name);
+        assert!(
+            err.to_string()
+                .contains("Unsupported DuckDB output file name"),
+            "{name}: {err}"
+        );
+    }
+    for name in [
+        "main.duckdb",
+        "plexos_data.duckdb",
+        "data_2024.duckdb",
+        "results.data.duckdb",
+        "raw/results.duckdb",
+        "",
+    ] {
+        validate_duckdb_output_path(std::path::Path::new(name))
+            .unwrap_or_else(|err| panic!("{name}: {err}"));
+    }
+}
+
+#[test]
+fn to_duckdb_rejects_schema_shadowing_names_before_staging() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("Data.duckdb");
+    let err = SolutionDataset::default()
+        .to_duckdb(&path)
+        .run()
+        .expect_err("Data.duckdb must be rejected");
+    assert!(err.to_string().contains("`data` schema"), "{err}");
+    assert_eq!(std::fs::read_dir(temp.path())?.count(), 0);
+    Ok(())
+}

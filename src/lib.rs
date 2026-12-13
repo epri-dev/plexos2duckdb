@@ -1108,6 +1108,27 @@ enum DataWriteWorkerEvent {
     },
 }
 
+/// DuckDB derives its catalog from the first nonempty part of the filename.
+/// If it matches a generated schema, two-part references such as `data.t`
+/// become ambiguous. Embedding a catalog in views would break reattachment.
+pub fn validate_duckdb_output_path(db_path: &std::path::Path) -> Result<()> {
+    let Some(name) = db_path.file_name() else {
+        return Ok(());
+    };
+    let name = name.to_string_lossy();
+    let Some(catalog) = name.split('.').find(|part| !part.is_empty()) else {
+        return Ok(());
+    };
+    for schema in ["data", "raw", "processed", "report"] {
+        if catalog.eq_ignore_ascii_case(schema) {
+            return Err(eyre!(
+                "Unsupported DuckDB output file name {name:?}. The catalog {catalog:?} makes references to the `{schema}` schema ambiguous. Choose a name such as solution.duckdb"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub struct DuckdbBuilder<'a> {
     dataset: &'a SolutionDataset,
     db_path: std::path::PathBuf,
@@ -2383,6 +2404,7 @@ impl SolutionDataset {
     ) -> Result<()> {
         let db_path = db_path.as_ref();
         self.ensure_output_is_not_source(db_path)?;
+        validate_duckdb_output_path(db_path)?;
         // Avoid doing a large conversion when publication would already be unsafe.
         // Repeat this check at publication, under the destination lock if replacing.
         Self::check_destination_wal(db_path)?;
