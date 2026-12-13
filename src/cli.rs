@@ -446,7 +446,8 @@ fn inspect_database(args: InspectArgs) -> Result<()> {
             args.input.display()
         ));
     }
-    let con = duckdb::Connection::open(&args.input)?;
+    let config = duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?;
+    let con = duckdb::Connection::open_with_flags(&args.input, config)?;
     let mut metadata = load_database_metadata(&con)?;
     metadata.database = args.input.display().to_string();
     let inventory = load_table_inventory(&con)?;

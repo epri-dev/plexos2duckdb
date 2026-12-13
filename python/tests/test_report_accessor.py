@@ -59,6 +59,17 @@ def _visible_attrs(accessor: plexos2duckdb.ReportAccessor) -> list[str]:
     return sorted(name for name in dir(accessor) if not name.startswith("_"))
 
 
+def test_cli_inspect_with_open_read_only_connection(
+    client: plexos2duckdb.PLEXOS2DuckDB,
+) -> None:
+    # Use an independent connection so inspect must run the CLI in another process.
+    with client.connect() as connection:
+        result = client.inspect(format="json")
+        assert connection.execute(
+            "SELECT value FROM main.plexos2duckdb WHERE key = 'model_name'"
+        ).fetchone() == (result["metadata"]["model_name"],)
+
+
 def test_report_returns_accessor(
     open_client: plexos2duckdb.PLEXOS2DuckDB,
 ) -> None:
