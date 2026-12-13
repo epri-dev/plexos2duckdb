@@ -118,7 +118,10 @@ For an extracted solution, pass the solution XML file as `--input`. Keep the mat
 `t_data_0.BIN`, `t_data_1.BIN` and other period files beside it. The `print-summary`
 command can read the XML without those files.
 
-If the output database already exists, re-run with `--force` to overwrite it:
+The output must be a different file from the input ZIP, XML, or any BIN and metadata files
+used by the conversion. This also applies to hard links and symbolic links.
+
+Use `--force` to replace an existing output database.
 
 ```shell
 plexos2duckdb convert --input "Model-DayAhead-Solution.zip" --output "Model-DayAhead-Solution.duckdb" --force

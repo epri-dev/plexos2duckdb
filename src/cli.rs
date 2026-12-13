@@ -268,6 +268,7 @@ fn resolve_output_path(
     } else {
         output_path
     };
+    ensure_output_is_not_input(&output_path, input)?;
     // Fail fast on a known collision, but leave the destination untouched until publication.
     if !force && output_path.try_exists()? {
         return Err(eyre!(
@@ -276,6 +277,18 @@ fn resolve_output_path(
         ));
     }
     Ok(output_path)
+}
+
+fn ensure_output_is_not_input(output: &std::path::Path, input: &std::path::Path) -> Result<()> {
+    use plexos2duckdb::utils::FileIdentity;
+    if let Some(destination) = FileIdentity::of_path(output)?
+        && FileIdentity::of_path(input)?.as_ref() == Some(&destination)
+    {
+        return Err(eyre!(
+            "Output path {output:?} refers to the input file {input:?}. Choose a different output path."
+        ));
+    }
+    Ok(())
 }
 
 fn quote_ident(identifier: &str) -> String {
@@ -834,12 +847,15 @@ fn convert(args: ConvertArgs) -> Result<()> {
     let model_name = dataset.model_name();
     let log_path = input_dir.join(format!("Model ( {model_name} ) Log.txt"));
     let dataset = if !model_name.contains(['/', '\\']) && log_path.exists() {
+        ensure_output_is_not_input(&output_path, &log_path)?;
         report("Reading simulation log");
         dataset.with_simulation_log(std::fs::read_to_string(&log_path)?)
     } else {
         dataset
     };
-    let dataset = if let Ok(run_stats) = std::fs::read_to_string(input_dir.join("runstats.json")) {
+    let run_stats_path = input_dir.join("runstats.json");
+    let dataset = if let Ok(run_stats) = std::fs::read_to_string(&run_stats_path) {
+        ensure_output_is_not_input(&output_path, &run_stats_path)?;
         report("Reading run stats");
         dataset.with_run_stats(run_stats)
     } else {

@@ -642,6 +642,7 @@ struct MemoObject {
 
 #[derive(Debug)]
 struct ZipXmlSource {
+    identity: utils::FileIdentity,
     archive: zip::ZipArchive<std::fs::File>,
     index: usize,
     plexos_param_index: Option<usize>,
@@ -972,6 +973,8 @@ pub struct SolutionDataset {
     timestamp_block: std::collections::BTreeMap<String, Vec<(i64, chrono::DateTime<chrono::Utc>)>>,
     data_tables: Vec<DataTable>,
     table_units_mapping: std::collections::HashMap<String, (String, i64)>,
+    // Files this dataset was read from; the DuckDB output must never replace one of them.
+    source_files: Vec<utils::FileIdentity>,
 }
 
 #[derive(Debug, Clone)]
@@ -1471,6 +1474,7 @@ impl SolutionDataset {
 
         Ok((
             ZipXmlSource {
+                identity: utils::FileIdentity::of_file(&archive_file)?,
                 archive,
                 index: xml_index_to_use,
                 plexos_param_index,
@@ -1501,6 +1505,7 @@ impl SolutionDataset {
         let mut dataset = self
             .with_file(path)
             .with_xml_reader_impl(std::io::BufReader::new(file), report)?;
+        dataset.source_files.push(source.identity);
         dataset.period_data = period_data;
         dataset.plexos_param_xml = plexos_param_xml;
         Ok(dataset)
@@ -1526,10 +1531,13 @@ impl SolutionDataset {
         let path = path.as_ref();
         Self::report_progress(&mut report, "Reading XML file");
         let file = std::fs::File::open(path)?;
+        let identity = utils::FileIdentity::of_file(&file)?;
         Self::report_progress(&mut report, "Parsing XML");
         let mut dataset = self
             .with_file(path)
             .with_xml_reader_impl(std::io::BufReader::new(file), report)?;
+
+        dataset.source_files.push(identity);
 
         // Probe only periods referenced by this XML. Missing BINs are fine for
         // summaries; conversion checks the periods needed by its selected tables.
@@ -2374,6 +2382,7 @@ impl SolutionDataset {
         overwrite: bool,
     ) -> Result<()> {
         let db_path = db_path.as_ref();
+        self.ensure_output_is_not_source(db_path)?;
         // Use the same selection for the storage, report views, and result catalog.
         let data_tables = self
             .data_tables
@@ -2905,6 +2914,30 @@ impl SolutionDataset {
             });
         }
         Ok(partitions)
+    }
+
+    fn ensure_output_is_not_source(&self, db_path: &std::path::Path) -> Result<()> {
+        let Some(output) = utils::FileIdentity::of_path(db_path)? else {
+            return Ok(());
+        };
+        let collision = || {
+            eyre!(
+                "Output path {:?} refers to the input file. Choose a different output path.",
+                db_path
+            )
+        };
+        if self.source_files.contains(&output) {
+            return Err(collision());
+        }
+        // Includes both caller-supplied handles and BINs next to standalone XML.
+        for data in self.period_data.values() {
+            if let PeriodData::File(file) = data
+                && utils::FileIdentity::of_file(file)? == output
+            {
+                return Err(collision());
+            }
+        }
+        Ok(())
     }
 
     fn prepare_period_data_for_plans(

@@ -199,18 +199,7 @@ fn run_convert(source_path: &Path, output_path: &Path) {
 }
 
 fn run_convert_with_args(source_path: &Path, output_path: &Path, extra_args: &[&str]) {
-    let output = Command::new(env!("CARGO_BIN_EXE_plexos2duckdb"))
-        .args([
-            "convert",
-            "--input",
-            source_path.to_str().expect("fixture path utf8"),
-            "--output",
-            output_path.to_str().expect("output path utf8"),
-            "--no-progress-bar",
-        ])
-        .args(extra_args)
-        .output()
-        .expect("run plexos2duckdb convert");
+    let output = run_convert_output(source_path, output_path, extra_args);
 
     assert!(
         output.status.success(),
@@ -1091,4 +1080,80 @@ fn mid_year_horizon_reports_timestamps_for_every_period() {
             "unexpected dates for nonzero values in report.{table}"
         );
     }
+}
+
+fn run_convert_output(input: &Path, output: &Path, extra_args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_plexos2duckdb"))
+        .arg("convert")
+        .arg("--input")
+        .arg(input)
+        .arg("--output")
+        .arg(output)
+        .arg("--no-progress-bar")
+        .args(extra_args)
+        .output()
+        .expect("run plexos2duckdb convert")
+}
+
+fn assert_convert_rejects_source_output(input: &Path, output: &Path, source: &Path) {
+    let original = std::fs::read(source).expect("read source");
+    for extra_args in [&["--force"][..], &[][..]] {
+        let result = run_convert_output(input, output, extra_args);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success(),
+            "convert {} -> {} {extra_args:?} must fail",
+            input.display(),
+            output.display()
+        );
+        assert!(
+            stderr.contains("refers to the input file")
+                || (extra_args.is_empty() && stderr.contains("already exists")),
+            "unexpected stderr for {} {extra_args:?}:\n{stderr}",
+            output.display()
+        );
+        assert_eq!(
+            std::fs::read(source).expect("read source"),
+            original,
+            "source must be untouched"
+        );
+    }
+}
+
+#[test]
+fn convert_force_never_replaces_its_own_input() {
+    let temp_dir = temp_dir();
+    let fixture_name = "Model_Base_Solution.zip";
+    let source_path = temp_dir.path().join(fixture_name);
+    std::fs::copy(fixture_dir().join(fixture_name), &source_path).expect("copy solution fixture");
+
+    // Explicit input file and an input chosen from its folder.
+    assert_convert_rejects_source_output(&source_path, &source_path, &source_path);
+    assert_convert_rejects_source_output(temp_dir.path(), &source_path, &source_path);
+    let dotted = temp_dir.path().join(".").join(fixture_name);
+    assert_convert_rejects_source_output(&source_path, &dotted, &source_path);
+
+    // Sidecars read during conversion are inputs too.
+    let run_stats = temp_dir.path().join("runstats.json");
+    std::fs::write(&run_stats, "{}").expect("write runstats");
+    assert_convert_rejects_source_output(&source_path, &run_stats, &run_stats);
+
+    #[cfg(unix)]
+    {
+        let alias_dir = tempfile::TempDir::new().expect("create alias dir");
+        let symlink = alias_dir.path().join("alias.zip");
+        std::os::unix::fs::symlink(&source_path, &symlink).expect("create symlink");
+        // Output through a symlink to the input, and input through a symlink to the output.
+        assert_convert_rejects_source_output(&source_path, &symlink, &source_path);
+        assert_convert_rejects_source_output(&symlink, &source_path, &source_path);
+        let hard_link = alias_dir.path().join("hardlink.duckdb");
+        std::fs::hard_link(&source_path, &hard_link).expect("create hard link");
+        assert_convert_rejects_source_output(&source_path, &hard_link, &source_path);
+    }
+
+    // Distinct outputs still work, including replacing an existing file with --force.
+    let output_path = generated_output_path(&temp_dir, fixture_name);
+    std::fs::write(&output_path, b"stale").expect("write stale output");
+    run_convert_with_args(&source_path, &output_path, &["--force"]);
+    assert_database_basics(&output_path, &source_path);
 }

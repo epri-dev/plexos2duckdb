@@ -25,6 +25,8 @@ fn extracted_xml_only_fills_missing_referenced_periods() -> Result<()> {
         .with_period_data([(0, explicit)].into_iter().collect())
         .with_xml_file(&xml)?;
     assert_eq!(dataset.period_data.len(), 2);
+    let sidecar = temp.path().join("t_data_1.BIN");
+    assert_output_rejected_as_source(&dataset, &sidecar, &sidecar)?;
     for (id, expected) in [(0, 7), (1, 1)] {
         let mut byte = [0];
         dataset.period_data[&id].read_exact_at(0, &mut byte)?;
@@ -452,5 +454,107 @@ fn renamed_zip_selects_solution_xml_instead_of_parameters() -> Result<()> {
     let dataset = SolutionDataset::default().with_zip_file(&zip_path)?;
     assert_eq!(dataset.model.len(), 1);
     assert_eq!(dataset.model.get(&1).expect("model exists").name, "actual");
+    Ok(())
+}
+
+const MINIMAL_SOLUTION_XML: &[u8] = b"<SolutionDataset xmlns=\"urn:solution\"><t_model><model_id>1</model_id><name>actual</name></t_model></SolutionDataset>";
+
+fn assert_output_rejected_as_source(
+    dataset: &SolutionDataset,
+    output: &std::path::Path,
+    source: &std::path::Path,
+) -> Result<()> {
+    let original = std::fs::read(source)?;
+    for overwrite in [true, false] {
+        let err = dataset
+            .to_duckdb(output)
+            .with_overwrite(overwrite)
+            .run()
+            .expect_err("writing over the source must fail");
+        assert!(
+            err.to_string().contains("refers to the input"),
+            "unexpected error for {}: {err}",
+            output.display()
+        );
+        assert_eq!(std::fs::read(source)?, original, "source must be untouched");
+    }
+    Ok(())
+}
+
+fn assert_no_stage_dirs(dir: &std::path::Path) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        assert!(
+            !name.to_string_lossy().starts_with("plexos2duckdb-stage-"),
+            "rejected output must not leave staging directories"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn overwrite_rejects_zip_source_and_its_aliases() -> Result<()> {
+    let temp_dir = tempfile::TempDir::new()?;
+    let zip_path = temp_dir.path().join("Model actual Solution.zip");
+    write_xml_zip(
+        &zip_path,
+        &[(
+            "Model actual Solution.xml",
+            std::str::from_utf8(MINIMAL_SOLUTION_XML)?,
+        )],
+    )?;
+    let dataset = SolutionDataset::default().with_zip_file(&zip_path)?;
+
+    assert_output_rejected_as_source(&dataset, &zip_path, &zip_path)?;
+    // Alternate spelling of the same path.
+    let dotted = temp_dir.path().join(".").join("Model actual Solution.zip");
+    assert_output_rejected_as_source(&dataset, &dotted, &zip_path)?;
+    #[cfg(unix)]
+    {
+        let symlink = temp_dir.path().join("alias.zip");
+        std::os::unix::fs::symlink(&zip_path, &symlink)?;
+        assert_output_rejected_as_source(&dataset, &symlink, &zip_path)?;
+        assert!(symlink.is_symlink(), "symlink alias must be untouched");
+        let hard_link = temp_dir.path().join("hardlink.duckdb");
+        std::fs::hard_link(&zip_path, &hard_link)?;
+        assert_output_rejected_as_source(&dataset, &hard_link, &zip_path)?;
+    }
+    assert_no_stage_dirs(temp_dir.path())?;
+
+    // A distinct, pre-existing output is still replaced when overwriting.
+    let output = temp_dir.path().join("out.duckdb");
+    std::fs::write(&output, b"stale")?;
+    dataset.to_duckdb(&output).with_overwrite(true).run()?;
+    assert_ne!(std::fs::read(&output)?, b"stale");
+    Ok(())
+}
+
+#[test]
+fn overwrite_rejects_xml_source() -> Result<()> {
+    let temp_dir = tempfile::TempDir::new()?;
+    let xml_path = temp_dir.path().join("Model actual Solution.xml");
+    std::fs::write(&xml_path, MINIMAL_SOLUTION_XML)?;
+    let dataset = SolutionDataset::default().with_xml_file(&xml_path)?;
+    assert_output_rejected_as_source(&dataset, &xml_path, &xml_path)?;
+
+    let output = temp_dir.path().join("Model actual Solution.duckdb");
+    dataset.to_duckdb(&output).with_overwrite(true).run()?;
+    assert!(output.is_file());
+    assert_eq!(std::fs::read(&xml_path)?, MINIMAL_SOLUTION_XML);
+    Ok(())
+}
+
+#[test]
+fn overwrite_rejects_standalone_period_data_file() -> Result<()> {
+    let temp_dir = tempfile::TempDir::new()?;
+    let bin_path = temp_dir.path().join("t_data_0.BIN");
+    std::fs::write(&bin_path, 1.5_f64.to_le_bytes())?;
+    let dataset = SolutionDataset::default()
+        .with_xml_string(std::str::from_utf8(MINIMAL_SOLUTION_XML)?)?
+        .with_period_data(indexmap::IndexMap::from([(
+            0,
+            std::fs::File::open(&bin_path)?,
+        )]));
+    assert_output_rejected_as_source(&dataset, &bin_path, &bin_path)?;
     Ok(())
 }
