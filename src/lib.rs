@@ -652,9 +652,39 @@ struct ZipPeriodData {
     archive_file: Arc<std::fs::File>,
     data_start: u64,
     data_len: u64,
+    index: usize,
+    name: String,
 }
 
 impl ZipPeriodData {
+    /// Random-access reads bypass the ZIP reader's CRC check, so stream the entry once
+    /// through it (constant memory, nothing written to disk) before trusting its bytes.
+    fn verify_checksum(&self) -> Result<()> {
+        let mut archive = zip::ZipArchive::new(self.archive_file.try_clone()?)?;
+        let mut file = archive.by_index(self.index)?;
+        if file.data_start() != Some(self.data_start) || file.size() != self.data_len {
+            return Err(eyre!(
+                "Stored BIN file '{}' changed while converting the ZIP archive",
+                self.name
+            ));
+        }
+        let verified = std::io::copy(&mut file, &mut std::io::sink()).map_err(|error| {
+            eyre!(
+                "Stored BIN file '{}' failed ZIP integrity check: {error}",
+                self.name
+            )
+        })?;
+        if verified != self.data_len {
+            return Err(eyre!(
+                "Stored BIN file '{}' length mismatch: ZIP directory says {} bytes, read {} bytes",
+                self.name,
+                self.data_len,
+                verified
+            ));
+        }
+        Ok(())
+    }
+
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
         let read_len = u64::try_from(buf.len()).map_err(|_| {
             std::io::Error::new(
@@ -832,19 +862,6 @@ impl DataValueMetadata {
             .checked_add(self.period_offset)
             .and_then(|v| v.checked_add(1))
             .ok_or_else(|| eyre!("block_id overflow for key_id {}", self.key_id))
-    }
-}
-
-impl PeriodData {
-    fn is_compressed_zip_entry(&self) -> bool {
-        matches!(self, Self::CompressedZipEntry(_))
-    }
-
-    fn compressed_zip_entry(&self) -> Option<&CompressedZipPeriodData> {
-        match self {
-            Self::CompressedZipEntry(entry) => Some(entry),
-            _ => None,
-        }
     }
 }
 
@@ -1416,10 +1433,20 @@ impl SolutionDataset {
                     let data_start = file.data_start().ok_or_else(|| {
                         eyre!("ZIP entry '{}' is missing a data start offset", name)
                     })?;
+                    if file.compressed_size() != file.size() {
+                        return Err(eyre!(
+                            "Stored BIN file '{}' has inconsistent ZIP sizes: {} compressed, {} uncompressed",
+                            name,
+                            file.compressed_size(),
+                            file.size()
+                        ));
+                    }
                     let entry = ZipPeriodData {
                         archive_file: archive_file.clone(),
                         data_start,
                         data_len: file.size(),
+                        index: i,
+                        name,
                     };
                     period_data.insert(digit, PeriodData::ZipEntry(entry));
                     continue;
@@ -2751,11 +2778,8 @@ impl SolutionDataset {
         }
 
         let staging_parent = Self::duckdb_staging_parent(db_path);
-        let materialized_period_data = self.materialize_compressed_period_data_for_plans(
-            &plans,
-            staging_parent.as_path(),
-            progress,
-        )?;
+        let materialized_period_data =
+            self.prepare_period_data_for_plans(&plans, staging_parent.as_path(), progress)?;
 
         if let Some(external_data_parquet_dir) = external_data_parquet_dir {
             let parent =
@@ -2883,59 +2907,51 @@ impl SolutionDataset {
         Ok(partitions)
     }
 
-    fn compressed_period_type_ids_for_plans(
-        &self,
-        plans: &[DataTableWritePlan],
-    ) -> Result<std::collections::BTreeSet<i64>> {
-        let mut period_type_ids = std::collections::BTreeSet::new();
-
-        for plan in plans {
-            for index_id in plan.index_ids.iter().copied() {
-                let ki = self.key_index(index_id)?;
-                let period_data = self.period_data.get(&ki.period_type_id).ok_or_else(|| {
-                    eyre!(
-                        "Missing t_data_{}.BIN for '{}'",
-                        ki.period_type_id,
-                        plan.table_name
-                    )
-                })?;
-                if period_data.is_compressed_zip_entry() {
-                    period_type_ids.insert(ki.period_type_id);
-                }
-            }
-        }
-
-        Ok(period_type_ids)
-    }
-
-    fn materialize_compressed_period_data_for_plans(
+    fn prepare_period_data_for_plans(
         &self,
         plans: &[DataTableWritePlan],
         staging_parent: &std::path::Path,
         progress: &mut Option<&mut dyn FnMut(DuckdbProgress)>,
     ) -> Result<Option<MaterializedPeriodDataFiles>> {
-        let period_type_ids = self.compressed_period_type_ids_for_plans(plans)?;
-        if period_type_ids.is_empty() {
+        // A BIN can back many properties. Verify each selected period only once.
+        let mut selected = std::collections::BTreeMap::new();
+        for plan in plans {
+            for &index_id in &plan.index_ids {
+                let id = self.key_index(index_id)?.period_type_id;
+                selected
+                    .entry(id)
+                    .or_insert_with(|| plan.table_name.as_str());
+            }
+        }
+        let mut compressed = Vec::new();
+        for (id, table) in selected {
+            let source = self
+                .period_data
+                .get(&id)
+                .ok_or_else(|| eyre!("Missing t_data_{id}.BIN for '{table}'"))?;
+            match source {
+                PeriodData::File(_) => {},
+                PeriodData::ZipEntry(entry) => {
+                    Self::report_duckdb_progress(
+                        progress,
+                        &format!("Verifying stored BIN file {}", entry.name),
+                    );
+                    entry.verify_checksum()?;
+                },
+                // Streaming a compressed entry to disk also validates its CRC.
+                PeriodData::CompressedZipEntry(entry) => compressed.push((id, entry)),
+            }
+        }
+        if compressed.is_empty() {
             return Ok(None);
         }
-
         let materialized_dir = tempfile::Builder::new()
             .prefix("plexos2duckdb-bin-")
             .tempdir_in(staging_parent)?;
         let mut files = std::collections::BTreeMap::new();
-        let total_periods = period_type_ids.len();
+        let total_periods = compressed.len();
 
-        for (idx, period_type_id) in period_type_ids.into_iter().enumerate() {
-            let period_data = self
-                .period_data
-                .get(&period_type_id)
-                .ok_or_else(|| eyre!("period type not found: {}", period_type_id))?;
-            let entry = period_data.compressed_zip_entry().ok_or_else(|| {
-                eyre!(
-                    "period type {} was expected to be compressed ZIP data",
-                    period_type_id
-                )
-            })?;
+        for (idx, (period_type_id, entry)) in compressed.into_iter().enumerate() {
             Self::report_duckdb_progress(
                 progress,
                 &format!(
@@ -5539,7 +5555,7 @@ mod tests {
         let mut progress: Option<&mut dyn FnMut(DuckdbProgress)> = None;
 
         let materialized = dataset
-            .materialize_compressed_period_data_for_plans(&plans, temp_dir.path(), &mut progress)?
+            .prepare_period_data_for_plans(&plans, temp_dir.path(), &mut progress)?
             .ok_or_else(|| eyre!("expected selected compressed period data to be materialized"))?;
 
         assert!(
@@ -5605,6 +5621,62 @@ mod tests {
             assert_eq!(actual, expected[offset..offset + 19]);
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn stored_bin_checksum_is_checked_before_publishing_selected_results() -> Result<()> {
+        use std::io::{Seek, SeekFrom};
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("solution.zip");
+        let mut original = zip::ZipArchive::new(std::fs::File::open(
+            "tests/data/plexos-solution-files/Model_Base_LT_Solution.zip",
+        )?)?;
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&path)?);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for i in 0..original.len() {
+            let mut entry = original.by_index(i)?;
+            writer.start_file(entry.name()?, options)?;
+            std::io::copy(&mut entry, &mut writer)?;
+        }
+        drop(writer.finish()?);
+        let offset = {
+            let mut archive = zip::ZipArchive::new(std::fs::File::open(&path)?)?;
+            archive.by_name("t_data_0.BIN")?.data_start().unwrap()
+        };
+        // Alter one value without changing offsets, lengths or the recorded CRC.
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut byte = [0u8];
+        file.read_exact(&mut byte)?;
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(&[byte[0] ^ 1])?;
+        drop(file);
+
+        let dataset = SolutionDataset::default().with_zip_file(&path)?;
+        let db = temp.path().join("results.duckdb");
+        // The intact daily BIN can still be used independently.
+        dataset
+            .to_duckdb(&db)
+            .with_data_table_name_pattern(regex::Regex::new("^LT__Day__")?)
+            .run()?;
+        let original = std::fs::read(&db)?;
+        for external in [false, true] {
+            let mut builder = dataset.to_duckdb(&db).with_overwrite(true);
+            if external {
+                builder = builder.with_external_data_parquet_dir("exports");
+            }
+            let err = builder
+                .run()
+                .expect_err("corrupt BIN must prevent publication");
+            assert!(err.to_string().contains("t_data_0.BIN"), "{err}");
+            assert_eq!(std::fs::read(&db)?, original);
+        }
+        assert!(!temp.path().join("exports").exists());
         Ok(())
     }
 }
