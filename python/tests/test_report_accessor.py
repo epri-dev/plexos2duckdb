@@ -136,6 +136,26 @@ def test_report_leaf_matches_direct_sql(
     assert via_accessor  # sanity: fixture is not empty
 
 
+def test_external_parquet_report_matches_native(
+    tmp_path: pathlib.Path, open_client: plexos2duckdb.PLEXOS2DuckDB
+) -> None:
+    external = plexos2duckdb.PLEXOS2DuckDB(
+        FIXTURE_ZIP,
+        output_path=tmp_path / "external.duckdb",
+        executable=os.environ.get("PLEXOS2DUCKDB_TEST_EXECUTABLE"),
+    )
+    external.convert(
+        external_data_parquet_dir=pathlib.Path("parts"),
+        table_name_pattern="^LT__Interval__System__Generators__Generation$",
+    )
+    assert len(list((tmp_path / "parts").rglob("*.parquet"))) == 1
+    with external as db:
+        assert (
+            db.report.LT.Interval.System.Generators.Generation.fetchall()
+            == open_client.report.LT.Interval.System.Generators.Generation.fetchall()
+        )
+
+
 def test_report_dir_supports_tab_completion(
     open_client: plexos2duckdb.PLEXOS2DuckDB,
 ) -> None:

@@ -5063,6 +5063,76 @@ mod tests {
     use super::*;
     use std::io::{Read as _, Write as _};
 
+    #[test]
+    fn hive_partition_labels_round_trip_without_changing_the_path() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let con = duckdb::Connection::open_in_memory()?;
+        for label in [
+            "Units Generating",
+            "CO₂/MWh = 50% + [A]*?",
+            r"..\..\value=123",
+            "A%2FB",
+            "A/B",
+            "Trailing. ",
+            "__HIVE_DEFAULT_PARTITION__",
+        ] {
+            let encoded = ExternalParquetLayout::partition_value(label);
+            assert!(!encoded.contains(['/', '\\', '=', '[', ']', '*', '?']));
+            assert!(!encoded.ends_with(['.', ' ']));
+            let dir = temp.path().join(format!("property={encoded}"));
+            std::fs::create_dir(&dir)?;
+            let file = SolutionDataset::path_string(&dir.join("part-00000.parquet"));
+            con.execute("COPY (SELECT 1 AS x) TO ? (FORMAT PARQUET)", [&file])?;
+            let decoded: String = con.query_row(
+                "SELECT property FROM read_parquet(?, hive_partitioning=true)",
+                [&file],
+                |row| row.get(0),
+            )?;
+            assert_eq!(decoded, label);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parquet_parts_follow_sample_order_even_when_larger_parts_run_first() -> Result<()> {
+        let mut dataset = SolutionDataset::default();
+        for (key_id, sample_id, membership_id, band_id, length) in [
+            (1, 2, 1, 1, 250_000),
+            (2, 1, 2, 1, 50_000),
+            (3, 1, 1, 2, 50_000),
+            (4, 1, 1, 1, 50_000),
+        ] {
+            dataset.key.insert(
+                key_id,
+                Key {
+                    key_id,
+                    sample_id,
+                    membership_id,
+                    band_id,
+                    ..Default::default()
+                },
+            );
+            dataset.key_index.push(KeyIndex {
+                key_id,
+                length,
+                ..Default::default()
+            });
+        }
+        let mut plan = DataTableWritePlan {
+            table_name: "Generation".into(),
+            index_ids: vec![0, 1, 2, 3],
+            estimated_values: 400_000,
+        };
+        dataset.order_parquet_series(&mut plan.index_ids)?;
+        let queue = DataWriteQueue::new(dataset.partition_data_table_plans(vec![plan], 2)?);
+        let (part, larger) = queue.next()?.unwrap();
+        assert_eq!((part, larger.index_ids), (1, vec![0]));
+        let (part, smaller) = queue.next()?.unwrap();
+        assert_eq!((part, smaller.index_ids), (0, vec![3, 2, 1]));
+        assert!(queue.next()?.is_none());
+        Ok(())
+    }
+
     fn build_small_database() -> Result<(tempfile::TempDir, std::path::PathBuf)> {
         let output_dir = tempfile::TempDir::new()?;
         let db_path = output_dir.path().join("result.duckdb");

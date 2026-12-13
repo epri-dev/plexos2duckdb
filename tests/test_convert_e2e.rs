@@ -514,7 +514,7 @@ fn convert_external_data_parquet_dir_creates_parquet_backed_data_views() {
     let temp_dir = temp_dir();
     let source_path = fixture_dir.join(fixture_name);
     let output_path = generated_output_path(&temp_dir, fixture_name);
-    let external_dir = temp_dir.path().join("external-data");
+    let external_dir = temp_dir.path().join("value=123/block_id=999");
     let external_dir_arg = external_dir
         .to_str()
         .expect("external path utf8")
@@ -525,7 +525,7 @@ fn convert_external_data_parquet_dir_creates_parquet_backed_data_views() {
         &output_path,
         &[
             "--table-name-pattern",
-            "^LT__Interval__System__Batteries__(Generation|Load)$",
+            "^LT__Interval__System__(Batteries__Load|Generators__Generation)$",
             "--external-data-parquet-dir",
             external_dir_arg.as_str(),
         ],
@@ -542,23 +542,16 @@ fn convert_external_data_parquet_dir_creates_parquet_backed_data_views() {
         );
     };
     assert!(
-        run_dir.join("data").is_dir(),
-        "expected external data directory at {}",
-        run_dir.join("data").display()
-    );
-    assert!(
         count_parquet_files(&external_dir) == 2,
         "expected external parquet files under {}",
         external_dir.display()
     );
-    for table in [
-        "LT__Interval__System__Batteries__Generation",
-        "LT__Interval__System__Batteries__Load",
-    ] {
+    for (collection, property) in [("Batteries", "Load"), ("Generators", "Generation")] {
         let expected_parquet_path = run_dir
-            .join("data")
-            .join(table)
-            .join(format!("{table}.part-00001.parquet"));
+            .join("results/phase=LT/period=Interval/parent_class=System")
+            .join(format!(
+                "collection={collection}/property={property}/part-00000.parquet"
+            ));
         assert!(
             expected_parquet_path.exists(),
             "expected external parquet file at {}",
@@ -568,8 +561,8 @@ fn convert_external_data_parquet_dir_creates_parquet_backed_data_views() {
 
     let con = open_connection(&output_path);
     let expected_tables = vec![
-        "LT__Interval__System__Batteries__Generation".to_string(),
         "LT__Interval__System__Batteries__Load".to_string(),
+        "LT__Interval__System__Generators__Generation".to_string(),
     ];
     assert_eq!(
         fetch_table_names(&con, "data", "BASE TABLE"),
@@ -604,14 +597,81 @@ fn convert_external_data_parquet_dir_creates_parquet_backed_data_views() {
         "unexpected external data root macro value",
     );
 
-    let count: i64 = con
+    assert_columns_exact(
+        &fetch_column_names(&con, "data", "LT__Interval__System__Generators__Generation"),
+        EXPECTED_DATA_COLUMNS,
+        "Hive partition labels must not leak into data views",
+    );
+    let (count, timestamps, generation): (i64, i64, f64) = con
         .query_row(
-            "SELECT COUNT(*) FROM data.\"LT__Interval__System__Batteries__Generation\"",
+            "SELECT count(*), count(DISTINCT timestamp), sum(value)
+             FROM report.LT__Interval__System__Generators__Generation",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("query external report under conflicting Hive ancestors");
+    assert_eq!((count, timestamps), (432, 144));
+    assert!((generation - 18_714.0).abs() < 0.001);
+}
+
+#[test]
+fn hive_scan_preserves_original_names_and_distinguishes_parent_classes() {
+    let temp_dir = temp_dir();
+    let output_path = temp_dir.path().join("solution.duckdb");
+    run_convert_with_args(
+        &fixture_dir().join("Model DAY_AHEAD Solution.zip"),
+        &output_path,
+        &[
+            "--table-name-pattern",
+            "^ST__Interval__((System|Generator)__Fuels__Offtake|System__Generators__Units_Generating)$",
+            "--external-data-parquet-dir",
+            "external",
+        ],
+    );
+
+    let con = open_connection(&output_path);
+    let root: String = con
+        .query_row(
+            "SELECT main.plexos2duckdb_external_data_root()",
             [],
             |row| row.get(0),
         )
-        .expect("count external data view rows");
-    assert_eq!(count, 144, "unexpected external data view row count");
+        .unwrap();
+    assert!(Path::new(&root).join(
+        "results/phase=ST/period=Interval/parent_class=System/collection=Generators/property=Units Generating/part-00000.parquet"
+    ).is_file());
+    let rows = con
+        .prepare(
+            "SELECT parent_class, collection, property, count(*)
+         FROM read_parquet(?, hive_partitioning=true)
+         WHERE phase='ST' AND period='Interval'
+         GROUP BY ALL ORDER BY ALL",
+        )
+        .unwrap()
+        .query_map([format!("{root}/results/**/*.parquet")], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            ("Generator".into(), "Fuels".into(), "Offtake".into(), 7584),
+            ("System".into(), "Fuels".into(), "Offtake".into(), 432),
+            (
+                "System".into(),
+                "Generators".into(),
+                "Units Generating".into(),
+                7584
+            ),
+        ]
+    );
 }
 
 #[test]
