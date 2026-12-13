@@ -157,12 +157,18 @@ def test_external_parquet_report_matches_native(
         output_path=tmp_path / "external.duckdb",
         executable=os.environ.get("PLEXOS2DUCKDB_TEST_EXECUTABLE"),
     )
+    # DuckDB can treat even unrelated parent directories as partition columns.
+    parts = pathlib.Path(
+        "parts/key_id=99/sample_id=99/band_id=99/membership_id=99/block_id=99/value=123"
+    )
     external.convert(
-        external_data_parquet_dir=pathlib.Path("parts"),
+        external_data_parquet_dir=parts,
         table_name_pattern="^LT__Interval__System__Generators__Generation$",
     )
-    assert len(list((tmp_path / "parts").rglob("*.parquet"))) == 1
+    assert len(list((tmp_path / parts).rglob("*.parquet"))) == 1
     with external as db:
+        sql = "SELECT * FROM data.LT__Interval__System__Generators__Generation ORDER BY ALL"
+        assert db.query(sql) == open_client.query(sql)
         assert (
             db.report.LT.Interval.System.Generators.Generation.fetchall()
             == open_client.report.LT.Interval.System.Generators.Generation.fetchall()
