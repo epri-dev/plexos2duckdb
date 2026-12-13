@@ -728,6 +728,74 @@ struct StagedDataFiles {
     table_files: std::collections::BTreeMap<String, Vec<std::path::PathBuf>>,
 }
 
+struct ExternalParquetLayout {
+    root: std::path::PathBuf,
+    table_dirs: std::collections::HashMap<String, std::path::PathBuf>,
+}
+
+impl ExternalParquetLayout {
+    fn new(run_dir: &std::path::Path, tables: &[&DataTable]) -> Result<Self> {
+        let root = run_dir.canonicalize()?;
+        let results = root.join("results");
+        std::fs::create_dir(&results)?;
+        let mut table_dirs = std::collections::HashMap::with_capacity(tables.len());
+        let mut parents = std::collections::HashSet::new();
+        for table in tables {
+            // Only phase and period have fixed labels. Use the original PLEXOS
+            // names for the other levels, preserving spaces and punctuation.
+            let [phase, period, ..] = &table.report_path;
+            let mut dir = results.clone();
+            for (key, label) in [
+                ("phase", phase),
+                ("period", period),
+                ("parent_class", &table.parent_class),
+                ("collection", &table.collection),
+                ("property", &table.property),
+            ] {
+                dir.push(format!("{key}={}", Self::partition_value(label)));
+                // Reuse exact prefixes only. Exclusive creation also catches aliases
+                // on case-insensitive filesystems before any worker writes data.
+                if key != "property" && !parents.insert(dir.clone()) {
+                    continue;
+                }
+                std::fs::create_dir(&dir).map_err(|err| {
+                    eyre!(
+                        "Cannot create Parquet partition '{}' for '{}': {err}",
+                        dir.display(),
+                        table.name
+                    )
+                })?;
+            }
+            table_dirs.insert(table.name.clone(), dir);
+        }
+        Ok(Self { root, table_dirs })
+    }
+
+    fn partition_value(label: &str) -> String {
+        // Hive readers URL-decode the value. Escape path separators, glob syntax,
+        // literal percent signs, and trailing spaces/dots (reserved on Windows).
+        let mut value = String::with_capacity(label.len());
+        for (i, byte) in label.bytes().enumerate() {
+            let reserved = (i == 0 && label == "__HIVE_DEFAULT_PARTITION__")
+                || (i + 1 == label.len() && matches!(byte, b' ' | b'.'));
+            if !reserved && (byte.is_ascii_alphanumeric() || b" _-.&()".contains(&byte)) {
+                value.push(byte as char);
+            } else {
+                value.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        value
+    }
+
+    fn part_path(&self, table: &str, part: usize) -> Result<std::path::PathBuf> {
+        let dir = self
+            .table_dirs
+            .get(table)
+            .ok_or_else(|| eyre!("Missing Parquet partition for '{table}'"))?;
+        Ok(dir.join(format!("part-{part:05}.parquet")))
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct DataValueMetadata {
     key_id: i64,
@@ -950,9 +1018,11 @@ impl DataWriteQueue {
         let mut numbered_plans = Vec::with_capacity(plans.len());
         for plan in plans {
             let part = part_counts.entry(plan.table_name.clone()).or_default();
-            *part += 1;
             numbered_plans.push((*part, plan));
+            *part += 1;
         }
+        // Number each property's files in series order before scheduling larger jobs first.
+        numbered_plans.sort_by_key(|(_, plan)| std::cmp::Reverse(plan.estimated_values));
         Self {
             plans: std::sync::Mutex::new(numbered_plans.into_iter()),
             cancelled: std::sync::atomic::AtomicBool::new(false),
@@ -1049,6 +1119,8 @@ impl<'a> DuckdbBuilder<'a> {
         self
     }
 
+    /// Write Hive-partitioned Parquet under a separate run directory and expose it
+    /// through the DuckDB data views. Relative paths resolve beside the database.
     pub fn with_external_data_parquet_dir<P: AsRef<std::path::Path>>(mut self, path: P) -> Self {
         self.external_data_parquet_dir = Some(path.as_ref().to_path_buf());
         self
@@ -2655,11 +2727,12 @@ impl SolutionDataset {
             let run_dir = tempfile::Builder::new()
                 .prefix("plexos2duckdb-data-")
                 .tempdir_in(parent)?;
+            let layout = ExternalParquetLayout::new(run_dir.path(), data_tables)?;
             self.populate_table_data_external_parquet(
                 con,
                 plans,
                 data_write_threads,
-                run_dir.path(),
+                &layout,
                 materialized_period_data.as_ref(),
                 progress,
             )?;
@@ -2769,7 +2842,6 @@ impl SolutionDataset {
                 estimated_values,
             });
         }
-        partitions.sort_by_key(|plan| std::cmp::Reverse(plan.estimated_values));
         Ok(partitions)
     }
 
@@ -3108,15 +3180,39 @@ impl SolutionDataset {
         )
     }
 
+    fn order_parquet_series(&self, index_ids: &mut [usize]) -> Result<()> {
+        // Sort whole BIN series before splitting them into files. This keeps sample
+        // ranges together for batched scans without sorting the individual readings.
+        let mut series = Vec::with_capacity(index_ids.len());
+        for &index_id in index_ids.iter() {
+            let key = self.key(self.key_index(index_id)?.key_id)?;
+            series.push((
+                key.sample_id,
+                key.membership_id,
+                key.band_id,
+                key.key_id,
+                index_id,
+            ));
+        }
+        series.sort_unstable();
+        for (index_id, (_, _, _, _, sorted_id)) in index_ids.iter_mut().zip(series) {
+            *index_id = sorted_id;
+        }
+        Ok(())
+    }
+
     fn populate_table_data_external_parquet(
         &self,
         con: &mut duckdb::Connection,
-        plans: Vec<DataTableWritePlan>,
+        mut plans: Vec<DataTableWritePlan>,
         configured_threads: Option<usize>,
-        run_dir: &std::path::Path,
+        layout: &ExternalParquetLayout,
         materialized_period_data: Option<&MaterializedPeriodDataFiles>,
         progress: &mut Option<&mut dyn FnMut(DuckdbProgress)>,
     ) -> Result<()> {
+        for plan in &mut plans {
+            self.order_parquet_series(&mut plan.index_ids)?;
+        }
         let total_tables = plans.len();
         let total_tasks = plans.iter().map(|plan| plan.index_ids.len().max(1)).sum();
         let worker_count = Self::resolve_data_write_threads(total_tasks, configured_threads);
@@ -3143,22 +3239,18 @@ impl SolutionDataset {
             }));
         }
 
-        let parquet_root = run_dir.canonicalize()?;
-        let worker_dir = parquet_root.join("data");
-        std::fs::create_dir_all(&worker_dir)?;
         let queue = DataWriteQueue::new(plans);
         let (tx, rx) = std::sync::mpsc::channel::<DataWriteWorkerEvent>();
         let staged_files = std::thread::scope(|scope| -> Result<Vec<StagedDataFiles>> {
             let mut handles = Vec::with_capacity(worker_count);
             for worker_idx in 0..worker_count {
-                let worker_dir = &worker_dir;
                 let worker_tx = tx.clone();
                 let queue = &queue;
                 handles.push(scope.spawn(move || -> Result<StagedDataFiles> {
                     let result = self.write_data_table_plans_to_parquet_files(
                         worker_idx,
                         queue,
-                        worker_dir,
+                        layout,
                         materialized_period_data,
                         &worker_tx,
                     );
@@ -3277,7 +3369,7 @@ impl SolutionDataset {
         })?;
 
         Self::report_duckdb_progress(progress, "Creating external parquet data views");
-        self.create_external_parquet_data_views(con, &parquet_root, &staged_files, progress)?;
+        self.create_external_parquet_data_views(con, &layout.root, &staged_files, progress)?;
         Ok(())
     }
 
@@ -3285,7 +3377,7 @@ impl SolutionDataset {
         &self,
         worker_idx: usize,
         queue: &DataWriteQueue,
-        worker_dir: &std::path::Path,
+        layout: &ExternalParquetLayout,
         materialized_period_data: Option<&MaterializedPeriodDataFiles>,
         worker_tx: &std::sync::mpsc::Sender<DataWriteWorkerEvent>,
     ) -> Result<std::collections::BTreeMap<String, Vec<std::path::PathBuf>>> {
@@ -3307,11 +3399,7 @@ impl SolutionDataset {
                 })
                 .map_err(|_| eyre!("Data write progress receiver stopped"))?;
 
-            let table_dir_name = Self::external_data_table_dir_name(&table_name);
-            let table_dir = worker_dir.join(&table_dir_name);
-            std::fs::create_dir_all(&table_dir)?;
-            let parquet_path =
-                table_dir.join(format!("{table_dir_name}.part-{part_id:05}.parquet"));
+            let parquet_path = layout.part_path(&table_name, part_id)?;
             let mut writer = Self::open_data_parquet_writer(&parquet_path)?;
             self.write_data_table_to_parquet(
                 &mut writer,
@@ -3432,7 +3520,7 @@ impl SolutionDataset {
     }
 
     fn open_data_parquet_writer(path: &std::path::Path) -> Result<ArrowWriter<std::fs::File>> {
-        let file = std::fs::File::create(path)?;
+        let file = std::fs::File::create_new(path)?;
         let writer_properties = WriterProperties::builder()
             .set_compression(Compression::UNCOMPRESSED)
             .set_max_row_group_row_count(Some(DATA_APPEND_BATCH_VALUES as usize))
@@ -3604,9 +3692,11 @@ impl SolutionDataset {
 
             let table_ident = Self::quote_ident(&table_name);
             let parquet_paths = Self::external_parquet_path_expr_list(parquet_root, &files)?;
+            // The file list already selects the property. Inferring Hive keys from the
+            // full path could replace real columns when a parent is named e.g. value=123.
             con.execute_batch(&format!(
                 "CREATE OR REPLACE VIEW data.{table_ident} AS
-                 SELECT * FROM read_parquet({parquet_paths});"
+                 SELECT * FROM read_parquet({parquet_paths}, hive_partitioning=false);"
             ))?;
 
             if let Some(report) = progress.as_mut() {
@@ -3632,6 +3722,9 @@ impl SolutionDataset {
                     .or_default()
                     .extend(files.iter().cloned());
             }
+        }
+        for files in files_by_table.values_mut() {
+            files.sort_unstable();
         }
         files_by_table
     }
@@ -3700,25 +3793,6 @@ impl SolutionDataset {
             ));
         }
         Ok(format!("[{}]", sql_values.join(", ")))
-    }
-
-    fn external_data_table_dir_name(table_name: &str) -> String {
-        let mut dir_name = String::with_capacity(table_name.len());
-        for byte in table_name.bytes() {
-            match byte {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' => {
-                    dir_name.push(byte as char);
-                },
-                _ => {
-                    dir_name.push_str(&format!("%{byte:02X}"));
-                },
-            }
-        }
-        if dir_name.is_empty() {
-            "_".to_string()
-        } else {
-            dir_name
-        }
     }
 
     fn resolve_external_data_parquet_dir(

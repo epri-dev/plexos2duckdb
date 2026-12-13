@@ -58,7 +58,7 @@ pub struct ConvertArgs {
     /// Regex matched against generated data table names; defaults to all tables
     #[arg(long)]
     pub table_name_pattern: Option<String>,
-    /// Root directory for external Parquet data (one subdirectory per conversion)
+    /// Store named Hive Parquet partitions under a new run directory here (relative to the output database)
     #[arg(long)]
     pub external_data_parquet_dir: Option<std::path::PathBuf>,
     /// Output format for diagnostics and results

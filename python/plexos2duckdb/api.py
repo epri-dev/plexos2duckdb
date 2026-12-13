@@ -315,6 +315,7 @@ class PLEXOS2DuckDB:
         force: bool = False,
         n_threads: int | None = None,
         table_name_pattern: str | None = None,
+        external_data_parquet_dir: str | pathlib.Path | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> pathlib.Path:
         # Publishing a new output would leave managed queries bound to the old database.
@@ -342,6 +343,8 @@ class PLEXOS2DuckDB:
             args.extend(["--n-threads", str(n_threads)])
         if table_name_pattern is not None:
             args.extend(["--table-name-pattern", table_name_pattern])
+        if external_data_parquet_dir is not None:
+            args.extend(["--external-data-parquet-dir", str(external_data_parquet_dir)])
 
         if on_event is None:
             completed = self._run_command(args)
