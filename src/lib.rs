@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 #![doc = include_str!("../README.md")]
 
 use std::sync::{Arc, LazyLock};
@@ -349,15 +348,12 @@ struct Object {
     show: bool,
     class_id: i64,
     category_id: i64,
-    guid: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
 struct Class {
     class_id: i64,
     name: String,
-    state: Option<i64>,
-    lang_id: i64,
     class_group_id: i64,
 }
 
@@ -365,8 +361,6 @@ struct Class {
 struct ClassGroup {
     class_group_id: i64,
     name: String,
-    lang_id: i64,
-    state: Option<i64>,
 }
 
 #[derive(Debug, Default, Clone, Hash, PartialEq, Eq)]
@@ -384,23 +378,12 @@ struct Collection {
 #[derive(Debug, Clone)]
 struct Period0 {
     interval_id: i64,
-    period_of_day: i64,
-    hour_id: i64,
-    day_id: i64,
-    week_id: i64,
-    month_id: i64,
-    quarter_id: Option<i64>,
-    fiscal_year_id: i64,
     datetime: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Debug, Clone)]
 struct Period1 {
     day_id: i64,
-    week_id: i64,
-    month_id: i64,
-    fiscal_year_id: i64,
-    quarter_id: Option<i64>,
     date: chrono::DateTime<chrono::Utc>,
 }
 
@@ -588,10 +571,8 @@ struct Attribute {
     attribute_id: i64,
     name: String,
     description: String,
-    enum_id: i64,
     lang_id: i64,
     class_id: i64,
-    input_mask: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Hash, PartialEq, Eq)]
@@ -1241,24 +1222,6 @@ impl SolutionDataset {
         }
     }
 
-    /// Get a unit by its ID
-    fn get_unit(&self, id: i64) -> Option<&Unit> {
-        self.unit.get(&id)
-    }
-
-    /// Get a category by its ID
-    fn get_category(&self, id: i64) -> Option<&Category> {
-        self.category.get(&id)
-    }
-
-    /// Get all categories of a specific class
-    fn get_categories_by_class(&self, class_id: i64) -> Vec<&Category> {
-        self.category
-            .values()
-            .filter(|c| c.class_id == class_id)
-            .collect()
-    }
-
     /// Override the model name used for metadata and, if set before loading, ZIP entry selection.
     pub fn with_model_name(mut self, model_name: String) -> Self {
         if !model_name.is_empty() {
@@ -1704,7 +1667,6 @@ impl SolutionDataset {
         let index = get_child(object_node, "index")?;
         let object_id = get_child(object_node, "object_id")?;
         let show = get_child(object_node, "show")?;
-        let guid = get_child(object_node, "GUID").ok();
 
         let object = Object {
             class_id,
@@ -1713,7 +1675,6 @@ impl SolutionDataset {
             index,
             object_id,
             show,
-            guid,
         };
         self.object.insert(object.object_id, object);
         Ok(())
@@ -1743,20 +1704,18 @@ impl SolutionDataset {
     fn parse_attribute(&mut self, attribute_node: &Node) -> Result<()> {
         let attribute_id = get_child(attribute_node, "attribute_id")?;
         let class_id = get_child(attribute_node, "class_id")?;
-        let enum_id = get_child(attribute_node, "enum_id")?;
+        // Required by the schema; validated but not exported.
+        get_child::<i64>(attribute_node, "enum_id")?;
         let name = get_child(attribute_node, "name")?;
         let description = get_child(attribute_node, "description")?;
-        let input_mask = get_child(attribute_node, "input_mask").ok();
         let lang_id = get_child(attribute_node, "lang_id")?;
 
         let attribute = Attribute {
             attribute_id,
             class_id,
-            enum_id,
             name,
             description,
             lang_id,
-            input_mask,
         };
         self.attribute.insert(attribute.attribute_id, attribute);
         Ok(())
@@ -1841,15 +1800,13 @@ impl SolutionDataset {
         let class_id = get_child(class_node, "class_id")?;
         let name = get_child(class_node, "name")?;
         let class_group_id = get_child(class_node, "class_group_id")?;
-        let lang_id = get_child(class_node, "lang_id")?;
-        let state = get_child(class_node, "state").ok();
+        // Required by the schema; validated but not exported.
+        get_child::<i64>(class_node, "lang_id")?;
 
         let class = Class {
             class_id,
             name,
             class_group_id,
-            lang_id,
-            state,
         };
         self.class.insert(class.class_id, class);
         Ok(())
@@ -1858,14 +1815,12 @@ impl SolutionDataset {
     fn parse_class_group(&mut self, class_group_node: &Node) -> Result<()> {
         let class_group_id = get_child(class_group_node, "class_group_id")?;
         let name = get_child(class_group_node, "name")?;
-        let lang_id = get_child(class_group_node, "lang_id")?;
-        let state = get_child(class_group_node, "state").ok();
+        // Required by the schema; validated but not exported.
+        get_child::<i64>(class_group_node, "lang_id")?;
 
         let class_group = ClassGroup {
             class_group_id,
             name,
-            lang_id,
-            state,
         };
         self.class_group
             .insert(class_group.class_group_id, class_group);
@@ -1978,25 +1933,16 @@ impl SolutionDataset {
 
     fn parse_period0(&mut self, period_node: &Node) -> Result<()> {
         let interval_id = get_child(period_node, "interval_id")?;
-        let hour_id = get_child(period_node, "hour_id")?;
-        let day_id = get_child(period_node, "day_id")?;
-        let week_id = get_child(period_node, "week_id")?;
-        let month_id = get_child(period_node, "month_id")?;
-        let fiscal_year_id = get_child(period_node, "fiscal_year_id")?;
+        // Required by the schema; validated but not exported.
+        for field in ["hour_id", "day_id", "week_id", "month_id", "fiscal_year_id"] {
+            get_child::<i64>(period_node, field)?;
+        }
         let datetime = get_period_datetime(period_node, "datetime")?;
-        let period_of_day = get_child(period_node, "period_of_day")?;
-        let quarter_id = get_child(period_node, "quarter_id").ok();
+        get_child::<i64>(period_node, "period_of_day")?;
 
         let period = Period0 {
             interval_id,
-            hour_id,
-            day_id,
-            week_id,
-            month_id,
-            fiscal_year_id,
             datetime,
-            period_of_day,
-            quarter_id,
         };
         self.period
             .get_mut("interval")
@@ -2008,18 +1954,11 @@ impl SolutionDataset {
     fn parse_period1(&mut self, period_node: &Node) -> Result<()> {
         let day_id = get_child(period_node, "day_id")?;
         let date = get_period_datetime(period_node, "date")?;
-        let week_id = get_child(period_node, "week_id")?;
-        let month_id = get_child(period_node, "month_id")?;
-        let fiscal_year_id = get_child(period_node, "fiscal_year_id")?;
-        let quarter_id = get_child(period_node, "quarter_id").ok();
-        let period = Period1 {
-            day_id,
-            date,
-            week_id,
-            month_id,
-            fiscal_year_id,
-            quarter_id,
-        };
+        // Required by the schema; validated but not exported.
+        for field in ["week_id", "month_id", "fiscal_year_id"] {
+            get_child::<i64>(period_node, field)?;
+        }
+        let period = Period1 { day_id, date };
 
         self.period
             .get_mut("day")
@@ -4907,20 +4846,6 @@ impl SolutionDataset {
             .ok_or_else(|| eyre!("Category not found for {category_id}"))
     }
 
-    fn attribute(&self, attribute_id: i64) -> Result<&Attribute> {
-        self.attribute
-            .get(&attribute_id)
-            .ok_or_else(|| eyre!("Attribute not found for {attribute_id}"))
-    }
-
-    fn object_name(&self, object_id: i64) -> Result<String> {
-        let object = self.object(object_id)?;
-        let class = self.class(object.class_id)?;
-        let category = self.category(object.category_id)?;
-
-        Ok(format!("{}_{}_{}", class.name, category.name, object.name))
-    }
-
     fn membership(&self, membership_id: i64) -> Result<&Membership> {
         self.membership
             .get(&membership_id)
@@ -4951,45 +4876,16 @@ impl SolutionDataset {
             .ok_or_else(|| eyre!("Unit not found for {unit_id}"))
     }
 
-    fn band(&self, band_id: i64) -> Result<&Band> {
-        self.band
-            .get(&band_id)
-            .ok_or_else(|| eyre!("Band not found for {band_id}"))
-    }
-
     fn sample(&self, sample_id: i64) -> Result<&Sample> {
         self.sample
             .get(&sample_id)
             .ok_or_else(|| eyre!("Sample not found for {sample_id}"))
     }
 
-    fn timeslice(&self, timeslice_id: i64) -> Result<&Timeslice> {
-        self.timeslice
-            .get(&timeslice_id)
-            .ok_or_else(|| eyre!("Timeslice not found for {timeslice_id}"))
-    }
-
     fn key_index(&self, index_id: usize) -> Result<&KeyIndex> {
         self.key_index
             .get(index_id)
             .ok_or_else(|| eyre!("Key index not found at position {index_id}"))
-    }
-
-    fn membership_name(&self, membership_id: i64) -> Result<String> {
-        let membership = self.membership(membership_id)?;
-        let collection_name = self.collection_name(membership.collection_id)?;
-        let child_class = self.class(membership.child_class_id)?;
-        let parent_class = self.class(membership.parent_class_id)?;
-        let parent_object = self.object(membership.parent_object_id)?;
-        let child_object = self.object(membership.child_object_id)?;
-        Ok(format!(
-            "{}_{}_{}_{}_{}",
-            collection_name,
-            parent_class.name,
-            child_class.name,
-            parent_object.name,
-            child_object.name
-        ))
     }
 
     fn period_name(&self, period_id: i64) -> &str {

@@ -205,6 +205,80 @@ fn repeated_ids_preserve_periods_objects_and_phases() -> Result<()> {
 }
 
 #[test]
+fn unstored_required_xml_fields_are_still_validated() -> Result<()> {
+    let records = [
+        (
+            "t_class",
+            "<class_id>1</class_id><name>System</name><class_group_id>1</class_group_id><lang_id>0</lang_id>",
+            &["lang_id"][..],
+        ),
+        (
+            "t_class_group",
+            "<class_group_id>1</class_group_id><name>Group</name><lang_id>0</lang_id>",
+            &["lang_id"],
+        ),
+        (
+            "t_attribute",
+            "<attribute_id>1</attribute_id><class_id>1</class_id><enum_id>2</enum_id><name>A</name><description>D</description><lang_id>0</lang_id>",
+            &["enum_id"],
+        ),
+        (
+            "t_period_0",
+            "<interval_id>1</interval_id><hour_id>1</hour_id><day_id>1</day_id><week_id>1</week_id><month_id>1</month_id><fiscal_year_id>1</fiscal_year_id><datetime>2024-01-01T00:00:00</datetime><period_of_day>1</period_of_day>",
+            &[
+                "hour_id",
+                "day_id",
+                "week_id",
+                "month_id",
+                "fiscal_year_id",
+                "period_of_day",
+            ],
+        ),
+        (
+            "t_period_1",
+            "<day_id>1</day_id><date>2024-01-01T00:00:00</date><week_id>1</week_id><month_id>1</month_id><fiscal_year_id>1</fiscal_year_id>",
+            &["week_id", "month_id", "fiscal_year_id"],
+        ),
+    ];
+    let parse = |tag: &str, fields: &str| -> Result<()> {
+        let text = format!("<SolutionDataset><{tag}>{fields}</{tag}></SolutionDataset>");
+        let mut dataset = SolutionDataset::default();
+        dataset.initialize_xml_record_maps();
+        xml::read_records(text.as_bytes(), |node| {
+            dataset.parse_xml_record(node.tag_name().name(), &node)
+        })
+    };
+    for (tag, fields, validated) in records {
+        parse(tag, fields)?;
+        for field in validated {
+            let element = fields
+                .split_inclusive(&format!("</{field}>"))
+                .next()
+                .and_then(|prefix| prefix.rfind(&format!("<{field}>")).map(|i| &prefix[i..]))
+                .expect("fixture contains each validated field");
+            let missing = parse(tag, &fields.replace(element, ""))
+                .expect_err("missing required field must fail")
+                .to_string();
+            assert!(
+                missing.starts_with(&format!("Missing {field} element")),
+                "{missing}"
+            );
+            let invalid = parse(
+                tag,
+                &fields.replace(element, &format!("<{field}>x</{field}>")),
+            )
+            .expect_err("non-integer required field must fail")
+            .to_string();
+            assert!(
+                invalid.starts_with(&format!("Invalid value for {field}")),
+                "{invalid}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn repeated_key_reads_each_period_and_report_rows_are_not_duplicated() -> Result<()> {
     let temp_dir = tempfile::tempdir()?;
     let mut period_data = indexmap::IndexMap::new();
