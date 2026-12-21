@@ -66,6 +66,226 @@ mod data_batches {
         }
     }
 }
+
+mod duckdb_writer {
+    use std::{
+        mem::MaybeUninit,
+        sync::{Arc, Mutex, Weak},
+    };
+
+    use color_eyre::{Result, eyre::eyre};
+    use duckdb::{core, vtab};
+
+    use super::{
+        DataSeries, DataTableWritePlan, MaterializedPeriodDataFiles, PeriodData, RowProgress,
+        SolutionDataset,
+    };
+
+    // A worker runs one INSERT at a time. The database catalog is shared by all
+    // connections, so each worker registers its own private, single-use input slot.
+    type Pending = Mutex<Option<Cursor>>;
+
+    pub(super) struct Writer {
+        connection: duckdb::Connection,
+        function: String,
+        pending: Arc<Pending>,
+    }
+
+    impl Writer {
+        pub(super) fn new(connection: &duckdb::Connection, id: usize) -> Result<Self> {
+            let function = format!("__plexos2duckdb_scan_{id}");
+            let pending = Arc::new(Pending::default());
+            // A failed bind must not leave the database holding a BIN handle or
+            // a progress sender while the main thread waits for the channel to close.
+            connection.register_table_function_with_extra_info::<Scan, _>(
+                &function,
+                &Arc::downgrade(&pending),
+            )?;
+            Ok(Self {
+                connection: connection.try_clone()?,
+                function,
+                pending,
+            })
+        }
+
+        pub(super) fn insert(
+            &mut self,
+            dataset: &SolutionDataset,
+            plan: &DataTableWritePlan,
+            prepared: Option<&MaterializedPeriodDataFiles>,
+            progress: RowProgress,
+        ) -> Result<()> {
+            let period = dataset.partition_period(plan)?;
+            let series = plan
+                .index_ids
+                .iter()
+                .map(|&index| dataset.data_series(index, period))
+                .collect::<Result<Vec<_>>>()?;
+            let cursor = Cursor {
+                source: dataset.open_period_data(period, prepared)?,
+                series: series.into_iter(),
+                offset: 0,
+                buffer: Vec::new(),
+                unread: 0..0,
+                progress,
+            };
+            let sql = format!(
+                "INSERT INTO data.{} SELECT * FROM {}()",
+                SolutionDataset::quote_ident(&plan.table_name),
+                self.function,
+            );
+            let transaction = self.connection.transaction()?;
+            *self
+                .pending
+                .lock()
+                .map_err(|_| eyre!("BIN input lock poisoned"))? = Some(cursor);
+            let inserted = transaction.execute(&sql, [])?;
+            if inserted as u128 != plan.estimated_values {
+                return Err(eyre!(
+                    "Expected {} rows for '{}', inserted {inserted}",
+                    plan.estimated_values,
+                    plan.table_name
+                ));
+            }
+            transaction.commit()?;
+            Ok(())
+        }
+    }
+
+    struct Scan;
+    type Callback<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    impl vtab::VTab for Scan {
+        type BindData = ();
+        type InitData = Mutex<Cursor>;
+
+        fn bind(info: &vtab::BindInfo) -> Callback<()> {
+            for name in [
+                "key_id",
+                "sample_id",
+                "band_id",
+                "membership_id",
+                "block_id",
+            ] {
+                info.add_result_column(name, core::LogicalTypeId::Bigint.into());
+            }
+            info.add_result_column("value", core::LogicalTypeId::Double.into());
+            Ok(())
+        }
+
+        fn init(info: &vtab::InitInfo) -> Callback<Self::InitData> {
+            // Parallelism is already partitioned across the converter's connections.
+            info.set_max_threads(1);
+            // SAFETY: Writer::new registers Scan with exactly Weak<Pending>. DuckDB
+            // keeps this object alive for the callback. Only owned data escapes.
+            let pending = unsafe { info.get_extra_info::<Weak<Pending>>().as_ref() }
+                .and_then(Weak::upgrade)
+                .ok_or("BIN writer no longer available")?;
+            let cursor = pending
+                .lock()
+                .map_err(|_| "BIN input lock poisoned")?
+                .take()
+                .ok_or("No pending BIN partition")?;
+            Ok(Mutex::new(cursor))
+        }
+
+        fn func(
+            info: &vtab::TableFunctionInfo<Self>,
+            output: &mut core::DataChunkHandle,
+        ) -> Callback<()> {
+            let mut cursor = info
+                .get_init_data()
+                .lock()
+                .map_err(|_| "BIN cursor lock poisoned")?;
+            cursor
+                .fill(output)
+                .map_err(|error| error.to_string().into())
+        }
+    }
+
+    struct Cursor {
+        source: PeriodData,
+        series: std::vec::IntoIter<DataSeries>,
+        offset: u64,
+        buffer: Vec<u8>,
+        unread: std::ops::Range<usize>,
+        progress: RowProgress,
+    }
+
+    impl Cursor {
+        fn fill(&mut self, output: &mut core::DataChunkHandle) -> Result<()> {
+            let [
+                mut key,
+                mut sample,
+                mut band,
+                mut membership,
+                mut block,
+                mut value,
+            ] = std::array::from_fn(|i| output.flat_vector(i));
+            // SAFETY: Scan::bind fixes the layout to five BIGINTs and one DOUBLE,
+            // without projection pushdown. Each vector is borrowed exactly once.
+            // The backing storage can be uninitialized until we publish the length.
+            let (mut ids, blocks, values) = unsafe {
+                (
+                    [
+                        key.as_mut_slice::<MaybeUninit<i64>>(),
+                        sample.as_mut_slice::<MaybeUninit<i64>>(),
+                        band.as_mut_slice::<MaybeUninit<i64>>(),
+                        membership.as_mut_slice::<MaybeUninit<i64>>(),
+                    ],
+                    block.as_mut_slice::<MaybeUninit<i64>>(),
+                    value.as_mut_slice::<MaybeUninit<f64>>(),
+                )
+            };
+            let mut rows = 0;
+            // Pack short series into the same vector. Returning zero rows would
+            // tell DuckDB the entire partition ended, even for an empty series.
+            while rows < values.len() {
+                let Some(series) = self.series.as_slice().first() else {
+                    break;
+                };
+                if self.offset == series.value_count {
+                    self.series.next();
+                    self.offset = 0;
+                    continue;
+                }
+                if self.unread.is_empty() {
+                    let bytes = series.read_chunk(&self.source, self.offset, &mut self.buffer)?;
+                    self.unread = 0..bytes;
+                }
+                let count = (self.unread.len() / 8).min(values.len() - rows);
+                let end = rows + count;
+                let labels = [
+                    series.key_id,
+                    series.sample_id,
+                    series.band_id,
+                    series.membership_id,
+                ];
+                for (column, id) in ids.iter_mut().zip(labels) {
+                    column[rows..end].fill(MaybeUninit::new(id));
+                }
+                let first = series.first_block(self.offset);
+                for (i, slot) in blocks[rows..end].iter_mut().enumerate() {
+                    slot.write(first + i as i64);
+                }
+                let byte_end = self.unread.start + count * 8;
+                let bytes = &self.buffer[self.unread.start..byte_end];
+                for (slot, decoded) in values[rows..end].iter_mut().zip(DataSeries::values(bytes)) {
+                    slot.write(decoded);
+                }
+                self.unread.start = byte_end;
+                self.offset += count as u64;
+                rows = end;
+            }
+            output.set_len(rows);
+            if rows != 0 {
+                self.progress.advance(rows)?;
+            }
+            Ok(())
+        }
+    }
+}
+
 mod publication;
 mod schema;
 pub mod utils;
@@ -408,7 +628,7 @@ struct ZipXmlSource {
     plexos_param_index: Option<usize>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ZipPeriodData {
     archive_file: Arc<std::fs::File>,
     data_start: u64,
@@ -510,21 +730,18 @@ impl CompressedZipPeriodData {
     }
 }
 
-#[derive(Debug, Clone)]
-struct DataRangeWriteTask {
+struct DataSeries {
     key_id: i64,
     sample_id: i64,
     band_id: i64,
     membership_id: i64,
-    period_type_id: i64,
     position: u64,
-    start_value_index: u64,
     value_count: u64,
     period_offset: i64,
 }
 
 enum DataWriter<'a> {
-    Direct(duckdb::Connection),
+    Direct(duckdb_writer::Writer),
     Parquet {
         layout: &'a ExternalParquetLayout,
         files: &'a mut StagedDataFiles,
@@ -604,36 +821,6 @@ impl ExternalParquetLayout {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct DataValueMetadata {
-    key_id: i64,
-    sample_id: i64,
-    band_id: i64,
-    membership_id: i64,
-    period_offset: i64,
-    start_value_index: u64,
-}
-
-impl DataValueMetadata {
-    fn block_id(&self, chunk_index: usize) -> Result<i64> {
-        let chunk_index = u64::try_from(chunk_index).map_err(|_| {
-            eyre!(
-                "block_id chunk index exceeds u64 for key_id {}",
-                self.key_id
-            )
-        })?;
-        let block_idx = self
-            .start_value_index
-            .checked_add(chunk_index)
-            .ok_or_else(|| eyre!("block_id overflow for key_id {}", self.key_id))?;
-        i64::try_from(block_idx)
-            .map_err(|_| eyre!("block_id exceeds i64 for key_id {}", self.key_id))?
-            .checked_add(self.period_offset)
-            .and_then(|v| v.checked_add(1))
-            .ok_or_else(|| eyre!("block_id overflow for key_id {}", self.key_id))
-    }
-}
-
 impl MaterializedPeriodDataFiles {
     fn new(dir: tempfile::TempDir, files: std::collections::BTreeMap<i64, std::fs::File>) -> Self {
         Self { _dir: dir, files }
@@ -644,27 +831,44 @@ impl MaterializedPeriodDataFiles {
     }
 }
 
-impl DataValueMetadata {
-    fn record_batch(&self, bytes: &[u8]) -> Result<RecordBatch> {
-        if bytes.len() % 8 != 0 {
-            return Err(eyre!(
-                "Data chunk byte length is not a multiple of f64 width for key_id {}",
-                self.key_id
-            ));
+impl DataSeries {
+    fn read_chunk(&self, source: &PeriodData, start: u64, buffer: &mut Vec<u8>) -> Result<usize> {
+        // Keep BIN reads large even when DuckDB asks for only one vector at a time.
+        let count = (self.value_count - start).min(DATA_APPEND_BATCH_VALUES);
+        let bytes = usize::try_from(count * 8)?;
+        if buffer.len() < bytes {
+            buffer.resize(bytes, 0);
         }
+        let offset = self.position + start * 8;
+        source
+            .read_exact_at(offset, &mut buffer[..bytes])
+            .map_err(|err| {
+                eyre!(
+                    "Failed reading period data for key_id {} at byte offset {offset}: {err}",
+                    self.key_id
+                )
+            })?;
+        Ok(bytes)
+    }
 
+    fn first_block(&self, start: u64) -> i64 {
+        // PLEXOS block IDs are one-based. data_series checked the last block.
+        self.period_offset + start as i64 + 1
+    }
+
+    fn values(bytes: &[u8]) -> impl ExactSizeIterator<Item = f64> {
+        let (values, remainder) = bytes.as_chunks::<8>();
+        debug_assert!(remainder.is_empty());
+        values.iter().copied().map(f64::from_le_bytes)
+    }
+
+    fn record_batch(&self, start: u64, bytes: &[u8]) -> Result<RecordBatch> {
         let value_count = bytes.len() / 8;
-        let mut values = Vec::with_capacity(value_count);
-        for chunk in bytes.chunks_exact(8) {
-            values.push(f64::from_le_bytes(
-                chunk.try_into().expect("chunks_exact gives eight bytes"),
-            ));
-        }
-
-        let mut block_ids = Vec::with_capacity(value_count);
-        for idx in 0..value_count {
-            block_ids.push(self.block_id(idx)?);
-        }
+        let values = Self::values(bytes).collect::<Vec<_>>();
+        let first = self.first_block(start);
+        let block_ids = (0..value_count)
+            .map(|i| first + i as i64)
+            .collect::<Vec<_>>();
 
         let columns: Vec<ArrayRef> = vec![
             Arc::new(Int64Array::from(vec![self.key_id; value_count])),
@@ -841,6 +1045,37 @@ impl DataWriteQueue {
 struct MaterializedPeriodDataFiles {
     _dir: tempfile::TempDir,
     files: std::collections::BTreeMap<i64, std::fs::File>,
+}
+
+struct RowProgress {
+    worker_id: usize,
+    index: usize,
+    sender: std::sync::mpsc::Sender<DataWriteWorkerEvent>,
+    rows: u64,
+    last_report: std::time::Instant,
+}
+
+impl RowProgress {
+    fn advance(&mut self, count: usize) -> Result<()> {
+        self.rows = self
+            .rows
+            .checked_add(count as u64)
+            .ok_or_else(|| eyre!("Written data row count exceeds u64"))?;
+        // Throttle by time rather than batch size: a DuckDB vector is much
+        // smaller than a Parquet batch, but both feed the same progress UI.
+        if self.last_report.elapsed() >= std::time::Duration::from_millis(200) {
+            let event = ProgressEvent::DataWorkerTableProgress {
+                worker_id: self.worker_id,
+                index: self.index,
+                rows: self.rows,
+            };
+            self.sender
+                .send(DataWriteWorkerEvent::Progress(event))
+                .map_err(|_| eyre!("Data write progress receiver stopped"))?;
+            self.last_report = std::time::Instant::now();
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -2124,8 +2359,8 @@ impl SolutionDataset {
                  SET threads = 1;",
             )?;
             (0..worker_count)
-                .map(|_| con.try_clone().map(DataWriter::Direct))
-                .collect::<duckdb::Result<Vec<_>>>()?
+                .map(|id| duckdb_writer::Writer::new(con, id).map(DataWriter::Direct))
+                .collect::<Result<Vec<_>>>()?
         };
         if let Some(report) = progress.as_mut() {
             report(DuckdbProgress::Event(ProgressEvent::DataWriteStart {
@@ -2267,21 +2502,16 @@ impl SolutionDataset {
                 keys,
                 rows,
             })?;
-            let report_rows = |rows| {
-                report(ProgressEvent::DataWorkerTableProgress {
-                    worker_id,
-                    index,
-                    rows,
-                })
+            let progress = RowProgress {
+                worker_id,
+                index,
+                sender: worker_tx.clone(),
+                rows: 0,
+                last_report: std::time::Instant::now(),
             };
             match writer {
-                DataWriter::Direct(con) => {
-                    self.write_data_table_to_duckdb(
-                        con,
-                        &plan,
-                        materialized_period_data,
-                        report_rows,
-                    )?;
+                DataWriter::Direct(writer) => {
+                    writer.insert(self, &plan, materialized_period_data, progress)?;
                 },
                 DataWriter::Parquet { layout, files } => {
                     let path = layout.part_path(&plan.table_name, part_id)?;
@@ -2289,7 +2519,7 @@ impl SolutionDataset {
                         &path,
                         &plan,
                         materialized_period_data,
-                        report_rows,
+                        progress,
                     )?;
                     files
                         .table_files
@@ -2313,28 +2543,65 @@ impl SolutionDataset {
         })
     }
 
-    fn write_data_table_to_duckdb(
+    fn partition_period(&self, plan: &DataTableWritePlan) -> Result<i64> {
+        let first = plan
+            .index_ids
+            .first()
+            .ok_or_else(|| eyre!("No key indexes for '{}'", plan.table_name))?;
+        Ok(self.key_index(*first)?.period_type_id)
+    }
+
+    fn open_period_data(
         &self,
-        con: &duckdb::Connection,
-        plan: &DataTableWritePlan,
-        materialized_period_data: Option<&MaterializedPeriodDataFiles>,
-        report_rows: impl FnMut(u64) -> Result<()>,
-    ) -> Result<()> {
-        con.execute_batch("BEGIN TRANSACTION;")?;
-        let mut appender = con.appender_to_db(&plan.table_name, "data")?;
-        self.write_data_table_batches(
-            plan,
-            materialized_period_data,
-            |record_batch| {
-                appender.append_record_batch(record_batch)?;
-                Ok(())
+        period: i64,
+        prepared: Option<&MaterializedPeriodDataFiles>,
+    ) -> Result<PeriodData> {
+        // Each partition uses one period. An owned handle lets DuckDB pull rows
+        // without storing references to the dataset or reopening paths by name.
+        if let Some(file) = prepared.and_then(|files| files.get(period)) {
+            return Ok(PeriodData::File(file.try_clone()?));
+        }
+        match self.period_data.get(&period) {
+            Some(PeriodData::File(file)) => Ok(PeriodData::File(file.try_clone()?)),
+            Some(PeriodData::ZipEntry(entry)) => Ok(PeriodData::ZipEntry(entry.clone())),
+            Some(PeriodData::CompressedZipEntry(_)) => {
+                Err(eyre!("t_data_{period}.BIN was not materialized"))
             },
-            report_rows,
-        )?;
-        appender.flush()?;
-        drop(appender);
-        con.execute_batch("COMMIT;")?;
-        Ok(())
+            None => Err(eyre!("Missing t_data_{period}.BIN")),
+        }
+    }
+
+    fn data_series(&self, index_id: usize, period: i64) -> Result<DataSeries> {
+        let ki = self.key_index(index_id)?;
+        let key_id = ki.key_id;
+        let key = self.key(key_id)?;
+        if ki.period_type_id != period {
+            return Err(eyre!("Inconsistent period for key_id {key_id}"));
+        }
+        if ki.position % 8 != 0 {
+            return Err(eyre!(
+                "BIN position misaligned for key_id {key_id} (pos_bytes={})",
+                ki.position
+            ));
+        }
+        // Validate the exclusive byte end and highest block once, before
+        // either writer steps through this monotonically increasing range.
+        ki.length
+            .checked_mul(8)
+            .and_then(|bytes| ki.position.checked_add(bytes))
+            .ok_or_else(|| eyre!("Byte offset overflow for key_id {key_id}"))?;
+        ki.period_offset
+            .checked_add(i64::try_from(ki.length)?)
+            .ok_or_else(|| eyre!("block_id overflow for key_id {key_id}"))?;
+        Ok(DataSeries {
+            key_id,
+            sample_id: key.sample_id,
+            band_id: key.band_id,
+            membership_id: key.membership_id,
+            position: ki.position,
+            value_count: ki.length,
+            period_offset: ki.period_offset,
+        })
     }
 
     fn order_parquet_series(&self, index_ids: &mut [usize]) -> Result<()> {
@@ -2363,78 +2630,30 @@ impl SolutionDataset {
         path: &std::path::Path,
         plan: &DataTableWritePlan,
         materialized_period_data: Option<&MaterializedPeriodDataFiles>,
-        report_rows: impl FnMut(u64) -> Result<()>,
+        mut progress: RowProgress,
     ) -> Result<()> {
+        let period = self.partition_period(plan)?;
+        let source = self.open_period_data(period, materialized_period_data)?;
         let mut writer = Self::open_data_parquet_writer(path)?;
-        self.write_data_table_batches(
-            plan,
-            materialized_period_data,
-            |record_batch| {
-                writer.write(&record_batch)?;
-                Ok(())
-            },
-            report_rows,
-        )?;
+        let mut write_batch = |batch: RecordBatch| {
+            writer.write(&batch)?;
+            progress.advance(batch.num_rows())
+        };
+        let mut buffer = Vec::new();
+        let mut batches = data_batches::Buffer::new(DATA_APPEND_BATCH_VALUES as usize);
+        for &index in &plan.index_ids {
+            let series = self.data_series(index, period)?;
+            let mut start = 0;
+            while start < series.value_count {
+                let bytes = series.read_chunk(&source, start, &mut buffer)?;
+                let batch = series.record_batch(start, &buffer[..bytes])?;
+                start += batch.num_rows() as u64;
+                batches.push(batch, &mut write_batch)?;
+            }
+        }
+        batches.flush(&mut write_batch)?;
         writer.close()?;
         Ok(())
-    }
-
-    fn write_data_table_batches(
-        &self,
-        plan: &DataTableWritePlan,
-        materialized_period_data: Option<&MaterializedPeriodDataFiles>,
-        mut write_batch: impl FnMut(RecordBatch) -> Result<()>,
-        mut report_rows: impl FnMut(u64) -> Result<()>,
-    ) -> Result<()> {
-        let mut chunk_buf = vec![0u8; (DATA_APPEND_BATCH_VALUES as usize) * 8];
-        let mut batches = data_batches::Buffer::new(DATA_APPEND_BATCH_VALUES as usize);
-        let mut written_rows = 0u64;
-        let mut last_report = std::time::Instant::now();
-        let mut write_and_report = |batch: RecordBatch| {
-            let rows = batch.num_rows() as u64;
-            write_batch(batch)?;
-            written_rows = written_rows
-                .checked_add(rows)
-                .ok_or_else(|| eyre!("Written data row count exceeds u64"))?;
-            if last_report.elapsed() >= std::time::Duration::from_millis(200) {
-                report_rows(written_rows)?;
-                last_report = std::time::Instant::now();
-            }
-            Ok(())
-        };
-        for index_id in plan.index_ids.iter().copied() {
-            let ki = self.key_index(index_id)?;
-            let key_id = ki.key_id;
-            let key = self.key(key_id)?;
-
-            if ki.position % 8 != 0 {
-                return Err(eyre!(
-                    "BIN position misaligned for key_id {} (pos_bytes={})",
-                    key_id,
-                    ki.position
-                ));
-            }
-
-            let task = DataRangeWriteTask {
-                key_id,
-                sample_id: key.sample_id,
-                band_id: key.band_id,
-                membership_id: key.membership_id,
-                period_type_id: ki.period_type_id,
-                position: ki.position,
-                start_value_index: 0,
-                value_count: ki.length,
-                period_offset: ki.period_offset,
-            };
-            self.write_data_range_task_batches(
-                &task,
-                materialized_period_data,
-                &mut chunk_buf,
-                |batch| batches.push(batch, &mut write_and_report),
-            )?;
-        }
-
-        batches.flush(&mut write_and_report)
     }
 
     fn open_data_parquet_writer(path: &std::path::Path) -> Result<ArrowWriter<std::fs::File>> {
@@ -2448,139 +2667,6 @@ impl SolutionDataset {
             DATA_RECORD_BATCH_SCHEMA.clone(),
             Some(writer_properties),
         )?)
-    }
-
-    fn write_data_range_task_batches(
-        &self,
-        task: &DataRangeWriteTask,
-        materialized_period_data: Option<&MaterializedPeriodDataFiles>,
-        chunk_buf: &mut [u8],
-        mut write_batch: impl FnMut(RecordBatch) -> Result<()>,
-    ) -> Result<()> {
-        if let Some(file) = materialized_period_data.and_then(|data| data.get(task.period_type_id))
-        {
-            return Self::write_data_range_task_batches_from_file(
-                file,
-                task,
-                chunk_buf,
-                &mut write_batch,
-            );
-        }
-
-        let period_data = self
-            .period_data
-            .get(&task.period_type_id)
-            .ok_or_else(|| eyre!("period type not found: {}", task.period_type_id))?;
-        let mut value_offset = 0u64;
-
-        while value_offset < task.value_count {
-            let chunk_values = (task.value_count - value_offset).min(DATA_APPEND_BATCH_VALUES);
-            let chunk_bytes = Self::data_chunk_byte_len(task.key_id, chunk_values)?;
-            let offset_delta = value_offset
-                .checked_mul(8)
-                .ok_or_else(|| eyre!("Byte offset overflow for key_id {}", task.key_id))?;
-            let chunk_offset = task
-                .position
-                .checked_add(offset_delta)
-                .ok_or_else(|| eyre!("Byte offset overflow for key_id {}", task.key_id))?;
-
-            period_data
-                .read_exact_at(chunk_offset, &mut chunk_buf[..chunk_bytes])
-                .map_err(|err| {
-                    eyre!(
-                        "Failed reading period data for key_id {} at byte offset {}: {}",
-                        task.key_id,
-                        chunk_offset,
-                        err
-                    )
-                })?;
-
-            Self::write_data_range_batch(
-                task,
-                value_offset,
-                &chunk_buf[..chunk_bytes],
-                &mut write_batch,
-            )?;
-            value_offset = value_offset
-                .checked_add(chunk_values)
-                .ok_or_else(|| eyre!("Value index overflow for key_id {}", task.key_id))?;
-        }
-
-        Ok(())
-    }
-
-    fn write_data_range_task_batches_from_file(
-        file: &std::fs::File,
-        task: &DataRangeWriteTask,
-        chunk_buf: &mut [u8],
-        write_batch: &mut impl FnMut(RecordBatch) -> Result<()>,
-    ) -> Result<()> {
-        let mut value_offset = 0u64;
-
-        while value_offset < task.value_count {
-            let chunk_values = (task.value_count - value_offset).min(DATA_APPEND_BATCH_VALUES);
-            let chunk_bytes = Self::data_chunk_byte_len(task.key_id, chunk_values)?;
-            let offset_delta = value_offset
-                .checked_mul(8)
-                .ok_or_else(|| eyre!("Byte offset overflow for key_id {}", task.key_id))?;
-            let chunk_offset = task
-                .position
-                .checked_add(offset_delta)
-                .ok_or_else(|| eyre!("Byte offset overflow for key_id {}", task.key_id))?;
-
-            Self::read_exact_at(file, chunk_offset, &mut chunk_buf[..chunk_bytes]).map_err(
-                |err| {
-                    eyre!(
-                        "Failed reading materialized period data for key_id {} at byte offset {}: {}",
-                        task.key_id,
-                        chunk_offset,
-                        err
-                    )
-                },
-            )?;
-
-            Self::write_data_range_batch(
-                task,
-                value_offset,
-                &chunk_buf[..chunk_bytes],
-                write_batch,
-            )?;
-            value_offset = value_offset
-                .checked_add(chunk_values)
-                .ok_or_else(|| eyre!("Value index overflow for key_id {}", task.key_id))?;
-        }
-
-        Ok(())
-    }
-
-    fn write_data_range_batch(
-        task: &DataRangeWriteTask,
-        value_offset: u64,
-        bytes: &[u8],
-        write_batch: &mut impl FnMut(RecordBatch) -> Result<()>,
-    ) -> Result<()> {
-        let metadata = DataValueMetadata {
-            key_id: task.key_id,
-            sample_id: task.sample_id,
-            band_id: task.band_id,
-            membership_id: task.membership_id,
-            period_offset: task.period_offset,
-            start_value_index: task
-                .start_value_index
-                .checked_add(value_offset)
-                .ok_or_else(|| eyre!("Value index overflow for key_id {}", task.key_id))?,
-        };
-        write_batch(metadata.record_batch(bytes)?)?;
-
-        Ok(())
-    }
-
-    fn data_chunk_byte_len(key_id: i64, chunk_values: u64) -> Result<usize> {
-        let chunk_bytes_u64 = chunk_values
-            .checked_mul(8)
-            .ok_or_else(|| eyre!("Chunk size overflow for key_id {}", key_id))?;
-        usize::try_from(chunk_bytes_u64)
-            .map_err(|_| eyre!("Chunk size exceeds usize for key_id {}", key_id))
     }
 
     fn create_external_parquet_data_views(
