@@ -122,7 +122,7 @@ def test_report_leaf_relation_has_expected_columns(
 ) -> None:
     relation = open_client.report.LT.Interval.System.Generators.Generation
     columns = list(relation.columns)
-    # Columns are defined by ``create_report_views`` in ``src/lib.rs``.
+    # Columns are defined by ``create_report_views`` in ``src/database/views.rs``.
     for expected in (
         "band",
         "sample_name",

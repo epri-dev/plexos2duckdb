@@ -1,4 +1,5 @@
 use super::*;
+use crate::{database, validate_duckdb_output_path};
 use std::io::{Read as _, Write as _};
 
 #[test]
@@ -178,9 +179,9 @@ fn repeated_ids_preserve_periods_objects_and_phases() -> Result<()> {
 
     let mut con = duckdb::Connection::open_in_memory()?;
     con.execute_batch("CREATE SCHEMA raw;")?;
-    dataset.populate_table_key_indexes(&mut con, &mut None)?;
-    dataset.populate_table_attribute_data(&mut con, &mut None)?;
-    dataset.populate_table_samples(&mut con, &mut None)?;
+    database::populate_table_key_indexes(&dataset, &mut con)?;
+    database::populate_table_attribute_data(&dataset, &mut con)?;
+    database::populate_table_samples(&dataset, &mut con)?;
     let indexes = con.prepare("SELECT key_id, period_type_id, position, length, period_offset FROM raw.key_indexes ORDER BY period_type_id")?
         .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, u64>(2)?, row.get::<_, u64>(3)?, row.get::<_, i64>(4)?)))?
         .collect::<duckdb::Result<Vec<_>>>()?;
@@ -352,8 +353,8 @@ fn repeated_key_reads_each_period_and_report_rows_are_not_duplicated() -> Result
                 let (parent_class, collection, property) = ("System", "Fixture", "Metric");
                 let report_path =
                     ["ST", period, parent_class, collection, property].map(str::to_owned);
-                DataTable {
-                    key: DataTableKey {
+                ResultGroup {
+                    key: ResultGroupKey {
                         phase: Phase::ST,
                         period_type_id,
                         collection_id: 1,
@@ -447,6 +448,118 @@ fn solution_xml_requires_the_document_root_for_strings_and_files() -> Result<()>
     assert!(error.to_string().contains("SolutionDataset"));
     std::fs::write(&path, "\u{feff}<s:SolutionDataset xmlns:s='urn:solution'/>")?;
     SolutionDataset::default().with_xml_file(&path)?;
+    Ok(())
+}
+
+#[test]
+fn read_zip_archive_falls_back_to_unicode_xml_name() -> Result<()> {
+    let temp_dir = tempfile::TempDir::new()?;
+    let zip_path = temp_dir.path().join("solution.zip");
+    let zip_file = std::fs::File::create(&zip_path)?;
+    let mut zip_writer = zip::ZipWriter::new(zip_file);
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+
+    zip_writer.start_file("Model Café Solution.xml", options)?;
+    zip_writer.write_all(b"<SolutionDataset />")?;
+    zip_writer.start_file("t_data_0.BIN", options)?;
+    let expected = 12.5_f64.to_le_bytes();
+    zip_writer.write_all(&expected)?;
+    zip_writer.finish()?;
+
+    let (mut source, period_data) =
+        SolutionDataset::read_zip_archive(&zip_path, "absent", &mut None)?;
+    let mut xml_content = String::new();
+    source
+        .archive
+        .by_index(source.index)?
+        .read_to_string(&mut xml_content)?;
+    assert_eq!(xml_content, "<SolutionDataset />");
+    let data = period_data
+        .get(&0)
+        .ok_or_else(|| eyre!("expected period data for digit 0"))?;
+    let mut actual = [0u8; 8];
+    data.read_exact_at(0, &mut actual)?;
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
+#[test]
+fn read_zip_archive_records_deflated_bin_entries_without_materializing() -> Result<()> {
+    let temp_dir = tempfile::TempDir::new()?;
+    let zip_path = temp_dir.path().join("Model_Base_Solution.zip");
+
+    let zip_file = std::fs::File::create(&zip_path)?;
+    let mut zip_writer = zip::ZipWriter::new(zip_file);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+
+    zip_writer.start_file("Model Base Solution.xml", options)?;
+    zip_writer.write_all(b"<SolutionDataset />")?;
+
+    zip_writer.start_file("t_data_0.BIN", options)?;
+    let expected = [1.25_f64, 2.5_f64];
+    for value in expected {
+        zip_writer.write_all(&value.to_le_bytes())?;
+    }
+    zip_writer.finish()?;
+
+    let (_xml_content, period_data) = SolutionDataset::read_zip_archive(&zip_path, "", &mut None)?;
+    let data = period_data
+        .get(&0)
+        .ok_or_else(|| eyre!("expected period data for digit 0"))?;
+
+    match data {
+        PeriodData::CompressedZipEntry(_) => {},
+        _ => return Err(eyre!("expected deflated ZIP period data metadata")),
+    }
+
+    Ok(())
+}
+
+#[test]
+fn read_zip_archive_uses_zip_offsets_for_stored_bin_entries() -> Result<()> {
+    let temp_dir = tempfile::TempDir::new()?;
+    let zip_path = temp_dir.path().join("Model_Base_Solution.zip");
+    let value_count = 300_000usize;
+    let mut expected = Vec::with_capacity(value_count * 8);
+
+    let zip_file = std::fs::File::create(&zip_path)?;
+    let mut zip_writer = zip::ZipWriter::new(zip_file);
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+
+    zip_writer.start_file("Model Base Solution.xml", options)?;
+    zip_writer.write_all(b"<SolutionDataset />")?;
+
+    zip_writer.start_file("t_data_0.BIN", options)?;
+    let mut state = 0x1234_5678_9abc_def0u64;
+    for _ in 0..value_count {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        let value = f64::from_bits(state);
+        let bytes = value.to_le_bytes();
+        expected.extend_from_slice(&bytes);
+        zip_writer.write_all(&bytes)?;
+    }
+    zip_writer.finish()?;
+
+    let (_xml_content, period_data) = SolutionDataset::read_zip_archive(&zip_path, "", &mut None)?;
+    let data = period_data
+        .get(&0)
+        .ok_or_else(|| eyre!("expected period data for digit 0"))?;
+    match data {
+        PeriodData::ZipEntry(_) => {},
+        _ => return Err(eyre!("expected stored ZIP period data metadata")),
+    }
+
+    for offset in [0usize, 8 * 123, 8 * 4097 + 3, expected.len() - 19] {
+        let mut actual = vec![0u8; 19];
+        data.read_exact_at(offset as u64, &mut actual)?;
+        assert_eq!(actual, expected[offset..offset + 19]);
+    }
+
     Ok(())
 }
 

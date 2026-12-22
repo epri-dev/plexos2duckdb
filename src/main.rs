@@ -1,3 +1,4 @@
+#[path = "cli/cli.rs"]
 mod cli;
 
 use clap::Parser;

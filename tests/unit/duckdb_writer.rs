@@ -1,10 +1,15 @@
+use super::data::DataWriteQueue;
+use super::parquet_writer::ExternalParquetLayout;
+use super::plan::DataTableWritePlan;
 use super::*;
+use crate::solution::{Key, KeyIndex, Phase, ResultGroup, ResultGroupKey};
+use color_eyre::eyre::eyre;
 use std::io::{Read as _, Write as _};
 
 fn build_small_database() -> Result<(tempfile::TempDir, std::path::PathBuf)> {
     let output_dir = tempfile::TempDir::new()?;
     let db_path = output_dir.path().join("result.duckdb");
-    let (con, stage_dir) = SolutionDataset::open_duckdb_write_connection(&db_path)?;
+    let (con, stage_dir) = publication::open_duckdb_write_connection(&db_path)?;
 
     con.execute_batch(
         "
@@ -12,7 +17,7 @@ fn build_small_database() -> Result<(tempfile::TempDir, std::path::PathBuf)> {
           INSERT INTO numbers VALUES (1), (2), (3);
         ",
     )?;
-    SolutionDataset::persist_duckdb_database(con, stage_dir, &db_path, false)?;
+    publication::persist_duckdb_database(con, stage_dir, &db_path, false)?;
 
     Ok((output_dir, db_path))
 }
@@ -124,8 +129,8 @@ fn write_file_period_data_database(
         });
         let (parent_class, collection) = ("System", "FileFixture");
         let report_path = ["ST", "Interval", parent_class, collection, property].map(str::to_owned);
-        data_tables.push(DataTable {
-            key: DataTableKey {
+        data_tables.push(ResultGroup {
+            key: ResultGroupKey {
                 phase: Phase::ST,
                 period_type_id: 0,
                 collection_id: 1,
@@ -163,19 +168,14 @@ fn write_file_period_data_database(
     }
     timestamp_block.insert("ST__Interval".to_string(), timestamps);
 
-    let dataset = SolutionDataset {
-        file: output_dir.path().join("source.xml"),
-        model_name_override: "file-period-data".to_string(),
-        key,
-        key_index,
-        period_data: period_data
-            .into_iter()
-            .map(|(period_type_id, file)| (period_type_id, PeriodData::File(file)))
-            .collect(),
-        timestamp_block,
-        data_tables,
-        ..Default::default()
-    };
+    let mut dataset = SolutionDataset::default()
+        .with_file(output_dir.path().join("source.xml"))
+        .with_model_name("file-period-data".to_string())
+        .with_period_data(period_data);
+    dataset.key = key;
+    dataset.key_index = key_index;
+    dataset.timestamp_block = timestamp_block;
+    dataset.data_tables = data_tables;
 
     let db_path = output_dir
         .path()
@@ -199,7 +199,7 @@ fn assert_file_period_data(db_path: &std::path::Path) -> Result<()> {
         let band_id = 300 + i64::try_from(table_idx)?;
         let membership_id = 400 + i64::try_from(table_idx)?;
         let period_offset = i64::try_from(table_idx)? * 10;
-        let table_ident = SolutionDataset::quote_ident(&table_name);
+        let table_ident = quote_ident(&table_name);
         let mut stmt = con.prepare(&format!(
             "SELECT key_id, sample_id, band_id, membership_id, block_id, value
              FROM data.{table_ident}
@@ -239,8 +239,8 @@ fn persist_database_renames_staging_file_into_place() -> Result<()> {
 }
 
 fn publish_empty_database(db_path: &std::path::Path, overwrite: bool) -> Result<()> {
-    let (con, stage_dir) = SolutionDataset::open_duckdb_write_connection(db_path)?;
-    SolutionDataset::persist_duckdb_database(con, stage_dir, db_path, overwrite)
+    let (con, stage_dir) = publication::open_duckdb_write_connection(db_path)?;
+    publication::persist_duckdb_database(con, stage_dir, db_path, overwrite)
 }
 
 #[test]
@@ -267,9 +267,11 @@ fn persist_database_preserves_wal_even_without_main_file() -> Result<()> {
 fn persist_database_refuses_active_writer_without_wal() -> Result<()> {
     const PROBE: &str = "PLEXOS2DUCKDB_TEST_WRITER_PROBE";
     if let Some(db) = std::env::var_os(PROBE) {
-        let err =
-            SolutionDataset::lock_existing_destination(std::path::Path::new(&db)).unwrap_err();
+        let db = std::path::Path::new(&db);
+        let err = publication::lock_existing_destination(db).unwrap_err();
         assert!(err.to_string().contains("cannot lock"));
+        // A stale --exact test path also exits successfully, but never writes this marker.
+        std::fs::write(db.with_extension("probe"), [])?;
         return Ok(());
     }
 
@@ -283,11 +285,15 @@ fn persist_database_refuses_active_writer_without_wal() -> Result<()> {
     let status = std::process::Command::new(std::env::current_exe()?)
         .args([
             "--exact",
-            "duckdb_writer_tests::persist_database_refuses_active_writer_without_wal",
+            "database::duckdb_writer_tests::persist_database_refuses_active_writer_without_wal",
         ])
         .env(PROBE, &db)
         .status()?;
     assert!(status.success());
+    assert!(
+        db.with_extension("probe").is_file(),
+        "lock probe did not run"
+    );
     drop(writer);
     assert_small_database(&db)
 }
@@ -321,68 +327,163 @@ fn file_period_data_writes_directly_with_four_threads() -> Result<()> {
 }
 
 #[test]
-fn read_zip_archive_falls_back_to_unicode_xml_name() -> Result<()> {
-    let temp_dir = tempfile::TempDir::new()?;
-    let zip_path = temp_dir.path().join("solution.zip");
-    let zip_file = std::fs::File::create(&zip_path)?;
-    let mut zip_writer = zip::ZipWriter::new(zip_file);
-    let options =
-        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+fn hive_partition_labels_round_trip_without_changing_the_path() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let con = duckdb::Connection::open_in_memory()?;
+    for label in [
+        "Units Generating",
+        "CO₂/MWh = 50% + [A]*?",
+        r"..\..\value=123",
+        "A%2FB",
+        "A/B",
+        "Trailing. ",
+        "__HIVE_DEFAULT_PARTITION__",
+    ] {
+        let encoded = ExternalParquetLayout::partition_value(label);
+        assert!(!encoded.contains(['/', '\\', '=', '[', ']', '*', '?']));
+        assert!(!encoded.ends_with(['.', ' ']));
+        let dir = temp.path().join(format!("property={encoded}"));
+        std::fs::create_dir(&dir)?;
+        let file = SolutionDataset::path_string(&dir.join("part-00000.parquet"));
+        con.execute("COPY (SELECT 1 AS x) TO ? (FORMAT PARQUET)", [&file])?;
+        let decoded: String = con.query_row(
+            "SELECT property FROM read_parquet(?, hive_partitioning=true)",
+            [&file],
+            |row| row.get(0),
+        )?;
+        assert_eq!(decoded, label);
+    }
+    Ok(())
+}
 
-    zip_writer.start_file("Model Café Solution.xml", options)?;
-    zip_writer.write_all(b"<SolutionDataset />")?;
-    zip_writer.start_file("t_data_0.BIN", options)?;
-    let expected = 12.5_f64.to_le_bytes();
-    zip_writer.write_all(&expected)?;
-    zip_writer.finish()?;
+fn partitioned_data_table() -> (SolutionDataset, DataTableWritePlan) {
+    let mut dataset = SolutionDataset::default();
+    for (key_id, sample_id, membership_id, band_id, length) in [
+        (1, 2, 1, 1, 250_000),
+        (2, 1, 2, 1, 50_000),
+        (3, 1, 1, 2, 50_000),
+        (4, 1, 1, 1, 50_000),
+    ] {
+        dataset.key.insert(
+            key_id,
+            Key {
+                key_id,
+                sample_id,
+                membership_id,
+                band_id,
+                ..Default::default()
+            },
+        );
+        dataset.key_index.push(KeyIndex {
+            key_id,
+            length,
+            ..Default::default()
+        });
+    }
+    let plan = DataTableWritePlan {
+        table_name: "Generation".into(),
+        index_ids: vec![0, 1, 2, 3],
+        estimated_values: 400_000,
+    };
+    (dataset, plan)
+}
 
-    let (mut source, period_data) =
-        SolutionDataset::read_zip_archive(&zip_path, "absent", &mut None)?;
-    let mut xml_content = String::new();
-    source
-        .archive
-        .by_index(source.index)?
-        .read_to_string(&mut xml_content)?;
-    assert_eq!(xml_content, "<SolutionDataset />");
-    let data = period_data
-        .get(&0)
-        .ok_or_else(|| eyre!("expected period data for digit 0"))?;
-    let mut actual = [0u8; 8];
-    data.read_exact_at(0, &mut actual)?;
-    assert_eq!(actual, expected);
+#[test]
+fn parquet_parts_follow_sample_order_even_when_larger_parts_run_first() -> Result<()> {
+    let (dataset, mut plan) = partitioned_data_table();
+    dataset.order_parquet_series(&mut plan.index_ids)?;
+    let queue = DataWriteQueue::new(dataset.partition_data_table_plans(vec![plan], 2)?);
+    let (part, larger) = queue.next()?.unwrap();
+    assert_eq!((part, larger.index_ids), (1, vec![0]));
+    let (part, smaller) = queue.next()?.unwrap();
+    assert_eq!((part, smaller.index_ids), (0, vec![3, 2, 1]));
+    assert!(queue.next()?.is_none());
     Ok(())
 }
 
 #[test]
-fn read_zip_archive_records_deflated_bin_entries_without_materializing() -> Result<()> {
-    let temp_dir = tempfile::TempDir::new()?;
-    let zip_path = temp_dir.path().join("Model_Base_Solution.zip");
+fn data_workers_report_partitioned_table_once() -> Result<()> {
+    let (dataset, plan) = partitioned_data_table();
+    let bin = tempfile::tempfile()?;
+    bin.set_len(250_000 * 8)?;
+    let dataset = dataset.with_period_data([(0, bin)].into_iter().collect());
+    let dir = tempfile::tempdir()?;
+    let layout = ExternalParquetLayout {
+        root: dir.path().to_owned(),
+        table_dirs: [(plan.table_name.clone(), dir.path().to_owned())].into(),
+    };
 
-    let zip_file = std::fs::File::create(&zip_path)?;
-    let mut zip_writer = zip::ZipWriter::new(zip_file);
-    let options = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
-
-    zip_writer.start_file("Model Base Solution.xml", options)?;
-    zip_writer.write_all(b"<SolutionDataset />")?;
-
-    zip_writer.start_file("t_data_0.BIN", options)?;
-    let expected = [1.25_f64, 2.5_f64];
-    for value in expected {
-        zip_writer.write_all(&value.to_le_bytes())?;
+    for target in [None, Some(&layout)] {
+        let mut con = duckdb::Connection::open_in_memory()?;
+        con.execute_batch("CREATE SCHEMA data;")?;
+        if target.is_none() {
+            dataset.create_data_table(&mut con, &plan)?;
+        }
+        let mut events = Vec::new();
+        dataset.write_data_tables(
+            &mut con,
+            vec![plan.clone()],
+            Some(2),
+            target,
+            None,
+            &mut Some(&mut |update| {
+                if let DuckdbProgress::Event(event) = update {
+                    events.push(event);
+                }
+            }),
+        )?;
+        let mut partitions = 0;
+        let mut tables = 0;
+        let mut finished = Vec::new();
+        assert!(matches!(
+            events[0],
+            ProgressEvent::DataWriteStart {
+                rows: 400_000,
+                partitions: 2,
+                workers: 2
+            }
+        ));
+        for event in events {
+            match event {
+                ProgressEvent::DataWorkerTableEnd { .. } => partitions += 1,
+                ProgressEvent::DataTableStart {
+                    index,
+                    total,
+                    table_name,
+                    keys,
+                } => {
+                    assert_eq!((index, total, keys, partitions), (1, 1, 4, 2));
+                    assert_eq!(table_name, plan.table_name);
+                    tables += 1;
+                },
+                ProgressEvent::DataWorkerFinished { completed, .. } => finished.push(completed),
+                _ => {},
+            }
+        }
+        assert_eq!(
+            (tables, finished.len(), finished.iter().sum::<usize>()),
+            (1, 2, 2)
+        );
+        let rows: i64 = con.query_row("SELECT count(*) FROM data.Generation", [], |r| r.get(0))?;
+        assert_eq!(rows, 400_000);
     }
-    zip_writer.finish()?;
+    Ok(())
+}
 
-    let (_xml_content, period_data) = SolutionDataset::read_zip_archive(&zip_path, "", &mut None)?;
-    let data = period_data
-        .get(&0)
-        .ok_or_else(|| eyre!("expected period data for digit 0"))?;
-
-    match data {
-        PeriodData::CompressedZipEntry(_) => {},
-        _ => return Err(eyre!("expected deflated ZIP period data metadata")),
-    }
-
+#[test]
+fn data_workers_surface_write_error_before_incomplete_table_error() -> Result<()> {
+    let (mut dataset, plan) = partitioned_data_table();
+    dataset.key_index[0].position = 1;
+    let mut con = duckdb::Connection::open_in_memory()?;
+    con.execute_batch("CREATE SCHEMA data;")?;
+    dataset.create_data_table(&mut con, &plan)?;
+    let error = dataset
+        .write_data_tables(&mut con, vec![plan], Some(1), None, None, &mut None)
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Data worker 1 failed: BIN position misaligned for key_id 1 (pos_bytes=1)"
+    );
     Ok(())
 }
 
@@ -411,19 +512,14 @@ fn materializes_only_compressed_period_data_used_by_plans() -> Result<()> {
     }
     zip_writer.finish()?;
 
-    let (_xml_content, period_data) = SolutionDataset::read_zip_archive(&zip_path, "", &mut None)?;
-    let key_index = vec![KeyIndex {
+    let mut dataset = SolutionDataset::default().with_zip_file(&zip_path)?;
+    dataset.key_index = vec![KeyIndex {
         key_id: 10,
         period_type_id: 1,
         length: 2,
         position: 0,
         period_offset: 0,
     }];
-    let dataset = SolutionDataset {
-        key_index,
-        period_data,
-        ..Default::default()
-    };
     let plans = vec![DataTableWritePlan {
         table_name: "selected_table".to_string(),
         index_ids: vec![0],
@@ -451,52 +547,6 @@ fn materializes_only_compressed_period_data_used_by_plans() -> Result<()> {
 
     assert_eq!(first, 10.0);
     assert_eq!(second, 20.0);
-    Ok(())
-}
-
-#[test]
-fn read_zip_archive_uses_zip_offsets_for_stored_bin_entries() -> Result<()> {
-    let temp_dir = tempfile::TempDir::new()?;
-    let zip_path = temp_dir.path().join("Model_Base_Solution.zip");
-    let value_count = 300_000usize;
-    let mut expected = Vec::with_capacity(value_count * 8);
-
-    let zip_file = std::fs::File::create(&zip_path)?;
-    let mut zip_writer = zip::ZipWriter::new(zip_file);
-    let options =
-        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-
-    zip_writer.start_file("Model Base Solution.xml", options)?;
-    zip_writer.write_all(b"<SolutionDataset />")?;
-
-    zip_writer.start_file("t_data_0.BIN", options)?;
-    let mut state = 0x1234_5678_9abc_def0u64;
-    for _ in 0..value_count {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1);
-        let value = f64::from_bits(state);
-        let bytes = value.to_le_bytes();
-        expected.extend_from_slice(&bytes);
-        zip_writer.write_all(&bytes)?;
-    }
-    zip_writer.finish()?;
-
-    let (_xml_content, period_data) = SolutionDataset::read_zip_archive(&zip_path, "", &mut None)?;
-    let data = period_data
-        .get(&0)
-        .ok_or_else(|| eyre!("expected period data for digit 0"))?;
-    match data {
-        PeriodData::ZipEntry(_) => {},
-        _ => return Err(eyre!("expected stored ZIP period data metadata")),
-    }
-
-    for offset in [0usize, 8 * 123, 8 * 4097 + 3, expected.len() - 19] {
-        let mut actual = vec![0u8; 19];
-        data.read_exact_at(offset as u64, &mut actual)?;
-        assert_eq!(actual, expected[offset..offset + 19]);
-    }
-
     Ok(())
 }
 
