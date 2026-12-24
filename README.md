@@ -118,10 +118,12 @@ For an extracted solution, pass the solution XML file as `--input`. Keep the mat
 `t_data_0.BIN`, `t_data_1.BIN` and other period files beside it. The `print-summary`
 command can read the XML without those files.
 
-DuckDB uses the first nonempty part of the filename before a dot as the catalog name.
-Names such as `data.duckdb`, `RAW.db`, `processed.v1.duckdb`, and `report.duckdb` conflict
-with the generated schemas. Use `--output solution.duckdb` if the default name conflicts.
-Avoid those four names when renaming or attaching a database, too.
+> [!WARNING]
+>
+> DuckDB uses the first nonempty part of the filename before a dot as the catalog name.
+> Names such as `data.duckdb`, `RAW.db`, `processed.v1.duckdb`, and `report.duckdb` conflict
+> with the generated schemas. Use `--output solution.duckdb` if the default name conflicts.
+> Avoid those four names when renaming or attaching a database, too.
 
 The output must be a different file from the input ZIP, XML, or any BIN and metadata files
 used by the conversion. This also applies to hard links and symbolic links.
