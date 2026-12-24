@@ -191,7 +191,7 @@ jobs:
           CXXFLAGS_x86_64_unknown_linux_gnu: "-g0"
         with:
           command: build
-          maturin-version: v1.11.5
+          maturin-version: v1.17.0
           working-directory: python
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux }}
