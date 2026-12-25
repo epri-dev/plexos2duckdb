@@ -109,7 +109,8 @@ impl SolutionDataset {
             let index_id = index_ids
                 .last()
                 .ok_or_else(|| eyre!("No key indexes for {name}"))?;
-            let unit_id = if property.is_summary {
+            // A property can have both units. Validate the one the report uses for this key.
+            let unit_id = if table_key.is_summary {
                 property.summary_unit_id
             } else {
                 property.unit_id
