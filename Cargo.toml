@@ -34,6 +34,10 @@ clap_complete = "4.6.11"
 quick-xml = "0.42.0"
 ahash = "0.8.12"
 
+# Use Apple's accelerated zlib for the large deflated BIN entries on Apple Silicon.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+zip = { version = "9.0.5", features = ["deflate-flate2-zlib"] }
+
 [target.'cfg(windows)'.dependencies]
 same-file = "1.0.6"
 

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{io::Write, sync::Arc};
 
 use color_eyre::{Result, eyre::eyre};
 
@@ -21,6 +21,10 @@ impl PeriodData {
     }
 }
 
+// Stream large ZIP members in bounded chunks instead of doing a file
+// read or write for every small buffer used by the ZIP decoder.
+const BIN_COPY_BUFFER_BYTES: usize = 512 * 1024;
+
 #[derive(Debug, Clone)]
 pub(crate) struct ZipPeriodData {
     pub(super) archive_file: Arc<std::fs::File>,
@@ -35,14 +39,15 @@ impl ZipPeriodData {
     /// through it (constant memory, nothing written to disk) before trusting its bytes.
     fn verify_checksum(&self) -> Result<()> {
         let mut archive = zip::ZipArchive::new(self.archive_file.try_clone()?)?;
-        let mut file = archive.by_index(self.index)?;
+        let file = archive.by_index(self.index)?;
         if file.data_start() != Some(self.data_start) || file.size() != self.data_len {
             return Err(eyre!(
                 "Stored BIN file '{}' changed while converting the ZIP archive",
                 self.name
             ));
         }
-        let verified = std::io::copy(&mut file, &mut std::io::sink()).map_err(|error| {
+        let mut reader = std::io::BufReader::with_capacity(BIN_COPY_BUFFER_BYTES, file);
+        let verified = std::io::copy(&mut reader, &mut std::io::sink()).map_err(|error| {
             eyre!(
                 "Stored BIN file '{}' failed ZIP integrity check: {error}",
                 self.name
@@ -109,8 +114,11 @@ impl CompressedZipPeriodData {
     fn materialize_to(&self, path: &std::path::Path) -> Result<()> {
         let mut archive = zip::ZipArchive::new(self.archive_file.try_clone()?)?;
         let mut file = archive.by_name(&self.name)?;
-        let mut output = std::fs::File::create(path)?;
-        let copied = std::io::copy(&mut file, &mut output)?;
+        let output = std::fs::File::create(path)?;
+        let mut writer = std::io::BufWriter::with_capacity(BIN_COPY_BUFFER_BYTES, output);
+        let copied = std::io::copy(&mut file, &mut writer)?;
+        // Drop would hide a failed final write from the workers reopening this BIN.
+        writer.flush()?;
         if copied != self.data_len {
             return Err(eyre!(
                 "Materialized BIN file '{}' length mismatch: ZIP directory says {} bytes, copied {} bytes",

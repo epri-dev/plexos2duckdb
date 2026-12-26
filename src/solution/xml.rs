@@ -4,78 +4,13 @@ use std::io::BufRead;
 
 use color_eyre::{Result, eyre::eyre};
 use quick_xml::{
-    Reader,
+    Reader, Writer,
     events::{BytesStart, Event},
+    utils::is_whitespace,
 };
 use roxmltree::Node;
 
 use super::{Phase, SolutionDataset};
-
-struct CapturedReader<R> {
-    source: R,
-    bytes: Vec<u8>,
-    consumed: usize,
-}
-
-impl<R: std::io::Read> CapturedReader<R> {
-    fn new(source: R) -> Self {
-        Self {
-            source,
-            bytes: Vec::new(),
-            consumed: 0,
-        }
-    }
-
-    fn consumed_bytes(&self) -> &[u8] {
-        &self.bytes[..self.consumed]
-    }
-
-    fn take_batch(&mut self, prefix: &[u8], suffix: &[u8]) -> Vec<u8> {
-        let mut next = Vec::with_capacity(self.bytes.capacity());
-        next.extend_from_slice(prefix);
-        next.extend_from_slice(&self.bytes[self.consumed..]);
-        let mut batch = std::mem::replace(&mut self.bytes, next);
-        batch.truncate(self.consumed);
-        batch.extend_from_slice(suffix);
-        self.consumed = prefix.len();
-        batch
-    }
-}
-
-impl<R: std::io::Read> std::io::Read for CapturedReader<R> {
-    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
-        if output.is_empty() {
-            return Ok(0);
-        }
-        let available = self.fill_buf()?;
-        let count = output.len().min(available.len());
-        output[..count].copy_from_slice(&available[..count]);
-        self.consume(count);
-        Ok(count)
-    }
-}
-
-impl<R: std::io::Read> BufRead for CapturedReader<R> {
-    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
-        if self.consumed == self.bytes.len() {
-            let start = self.bytes.len();
-            self.bytes.resize(start + 8192, 0);
-            match self.source.read(&mut self.bytes[start..]) {
-                Ok(count) => self.bytes.truncate(start + count),
-                Err(error) => {
-                    self.bytes.truncate(start);
-                    return Err(error);
-                },
-            }
-        }
-        Ok(&self.bytes[self.consumed..])
-    }
-
-    fn consume(&mut self, count: usize) {
-        assert!(count <= self.bytes.len() - self.consumed);
-        self.consumed += count;
-    }
-}
 
 // Parameter XML has a different root and is optional. Keep decoding lazy so
 // a metadata-only summary doesn't have to parse the parameter document.
@@ -152,8 +87,11 @@ pub(super) fn read_records(
 }
 
 fn read_batches(source: impl BufRead, mut emit: impl FnMut(Vec<u8>) -> Result<()>) -> Result<()> {
-    let mut reader = Reader::from_reader(CapturedReader::new(source));
+    const BATCH_BYTES: usize = 256 * 1024;
+
+    let mut reader = Reader::from_reader(source);
     reader.config_mut().check_comments = true;
+    let mut batch = Writer::new(Vec::with_capacity(BATCH_BYTES));
     let mut buffer = Vec::new();
     let mut root_prefix = Vec::new();
     let mut root_end = None;
@@ -163,6 +101,7 @@ fn read_batches(source: impl BufRead, mut emit: impl FnMut(Vec<u8>) -> Result<()
     let mut declaration_seen = false;
 
     loop {
+        buffer.clear();
         let event = reader.read_event_into(&mut buffer)?;
         let mut opening_root = false;
         match &event {
@@ -194,15 +133,13 @@ fn read_batches(source: impl BufRead, mut emit: impl FnMut(Vec<u8>) -> Result<()
                     root_closed = true;
                 }
             },
-            Event::Text(text) if depth == 0 => {
-                if text
-                    .as_ref()
-                    .as_bytes()
-                    .iter()
-                    .any(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
-                {
-                    return Err(eyre!("Text outside the XML root element"));
-                }
+            Event::Text(text) if depth == 0 && !text.bytes().all(is_whitespace) => {
+                return Err(eyre!("Text outside the XML root element"));
+            },
+            // Indentation between records and fields would become millions of
+            // unused DOM nodes. Field values, even whitespace, start at depth 3.
+            Event::Text(text) if matches!(depth, 1 | 2) && text.bytes().all(is_whitespace) => {
+                continue;
             },
             Event::CData(_) if depth == 0 => {
                 return Err(eyre!("CDATA outside the XML root element"));
@@ -218,21 +155,25 @@ fn read_batches(source: impl BufRead, mut emit: impl FnMut(Vec<u8>) -> Result<()
                 if !root_closed || depth != 0 {
                     return Err(eyre!("Missing or unclosed XML root element"));
                 }
-                return emit(reader.get_mut().take_batch(&[], &[]));
+                return emit(batch.into_inner());
             },
             _ => {},
         }
 
+        batch.write_event(event)?;
         if opening_root {
-            root_prefix = reader.get_ref().consumed_bytes().to_vec();
+            root_prefix = batch.get_ref().clone();
         }
-        if depth == 1 && reader.get_ref().consumed_bytes().len() >= 262_144 {
-            let bytes = reader
-                .get_mut()
-                .take_batch(&root_prefix, root_end.as_ref().expect("root is open"));
+        if depth == 1 && batch.get_ref().len() >= BATCH_BYTES {
+            // Each batch must be a standalone document with the original
+            // root namespace declarations, and may end only between records.
+            let mut bytes = batch.into_inner();
+            bytes.extend_from_slice(root_end.as_ref().expect("root is open"));
             emit(bytes)?;
+            let mut next = Vec::with_capacity(BATCH_BYTES);
+            next.extend_from_slice(&root_prefix);
+            batch = Writer::new(next);
         }
-        buffer.clear();
     }
 }
 
